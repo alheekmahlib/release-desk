@@ -58,6 +58,11 @@ final class AppModel {
     var privacy: Bool = UserDefaults.standard.bool(forKey: "privacyMode") {
         didSet { UserDefaults.standard.set(privacy, forKey: "privacyMode") }
     }
+    /// After a release that went well, delete the build folders of earlier
+    /// versions and downloaded cloud bundles. Off unless turned on.
+    var cleanBuilds: Bool = UserDefaults.standard.bool(forKey: "cleanBuilds") {
+        didSet { UserDefaults.standard.set(cleanBuilds, forKey: "cleanBuilds") }
+    }
     /// A key file dropped on the window, handed to the Connect sheet.
     var droppedKey: URL?
     @ObservationIgnored private var appTeam: [String: UUID] = [:]
@@ -554,6 +559,8 @@ final class AppModel {
     }
 
     func launch(_ plan: ReleasePlan) throws -> ReleaseRun {
+        var plan = plan
+        plan.cleanUp = cleanBuilds
         let run: ReleaseRun
         if plan.platform == .windows {
             guard let team = team(ofApp: plan.app.id) else { throw ReleaseError.precondition("No Partner Center account for this app") }

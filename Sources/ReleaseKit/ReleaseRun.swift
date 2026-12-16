@@ -171,6 +171,9 @@ public struct ReleasePlan: Sendable {
     public var submitForReview: Bool
     /// Stops after export: everything local, nothing sent to Apple.
     public var rehearsal: Bool
+    /// After a run that went well, delete the build folders of earlier
+    /// versions and cloud bundles already sent to the stores.
+    public var cleanUp = false
 
     public init(app: ASCApp, projectRoot: URL, version: String, build: Int, recipe: IOSRecipe, teamID: String?,
                 groups: [ASCBetaGroup], whatsNew: [String: String], submitForReview: Bool, rehearsal: Bool) {
@@ -220,6 +223,9 @@ public final class ReleaseRun: Identifiable {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private let sink: LogSink
     @ObservationIgnored private var nextLineID = 0
+    /// Folders that runs still in progress use; cleanup leaves them alone.
+    private static var inUse: Set<String> = []
+    @ObservationIgnored private var claimed: Set<String> = []
 
     public init(plan: ReleasePlan, apple: ASCClient? = nil, play: PlayClient? = nil, appGallery: AppGalleryClient? = nil,
                 microsoft: MicrosoftStoreClient? = nil, github: GitHubClient? = nil) {
@@ -363,17 +369,47 @@ public final class ReleaseRun: Identifiable {
             if let c = current, !step(c).state.isFinished { set(c, .failed("Cancelled")) }
             finish(.cancelled)
         } else {
+            if plan.cleanUp { cleanUp() }
             log(plan.rehearsal ? "Rehearsal finished. The \(plan.platform == .ios ? "IPA" : plan.platform == .macos ? "PKG" : "bundle") is ready at \(ipa?.path ?? "?")." : "Shipped \(plan.app.name) \(plan.version) (\(plan.build)).", .success)
             finish(.succeeded)
         }
     }
 
     private func finish(_ p: Phase) {
+        Self.inUse.subtract(claimed)
+        claimed = []
         phase = p
         finished = Date()
         current = nil
         sink.flushNow()
         onFinish?(self)
+    }
+
+    private func claim(_ dir: URL) {
+        let path = dir.standardizedFileURL.path
+        claimed.insert(path)
+        Self.inUse.insert(path)
+    }
+
+    /// Deletes the build folders of earlier versions of this platform and
+    /// cloud bundles. A rehearsal keeps its own output; a real release keeps
+    /// only its own version folder (a cloud bundle is in the store by now).
+    private func cleanUp() {
+        var busy = Self.inUse.subtracting(claimed)
+        if plan.rehearsal { busy.formUnion(claimed) }
+        var targets = BuildCleanup.cloudBundles(busy: busy)
+        if plan.platform.isApple, plan.cloud == nil {
+            targets += BuildCleanup.oldBuilds(in: root, platform: plan.platform == .macos ? "macos" : "ios",
+                                              keep: "\(plan.version)-\(plan.build)", busy: busy)
+        }
+        guard !targets.isEmpty else { return }
+        let result = BuildCleanup.remove(targets)
+        if let ipa, !FileManager.default.fileExists(atPath: ipa.path) { self.ipa = nil }
+        if !result.removed.isEmpty {
+            let names = result.removed.map(\.lastPathComponent).joined(separator: ", ")
+            log("Cleaned up \(names) · freed \(ByteCountFormatter.string(fromByteCount: result.bytes, countStyle: .file))", .success)
+        }
+        for url in result.failed { log("Could not delete \(url.path)", .warning) }
     }
 
     struct Context {
@@ -427,6 +463,7 @@ public final class ReleaseRun: Identifiable {
         let work = root.appendingPathComponent("build/\(plan.platform == .macos ? "macos" : "ios")/release-desk/\(plan.version)-\(plan.build)", isDirectory: true)
         try? FileManager.default.removeItem(at: work)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        claim(work)
         ctx.workDir = work
 
         let key = client.key
@@ -796,7 +833,8 @@ public final class ReleaseRun: Identifiable {
         }
         if cloud.target == .android {
             detail(.cloudBuild, "Downloading the app bundle")
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ReleaseDesk-aab-\(run.id)")
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(BuildCleanup.cloudBundlePrefix)\(run.id)")
+            claim(dir)
             _ = try await github.downloadArtifact(cloud.repo, runID: run.id, name: CloudTarget.androidArtifact, into: dir)
             guard let aab = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)?
                 .compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "aab" }) else {
