@@ -558,16 +558,39 @@ public final class ReleaseRun: Identifiable {
                 nested.append(item)
             }
         }
+        // Each extension keeps its own entitlements (a widget's App Group); export
+        // signs with whatever this pre-sign carries.
+        var extensionEntitlements: [String: URL] = [:]
+        if nested.contains(where: { $0.pathExtension == "appex" }) {
+            do {
+                extensionEntitlements = try await ExtensionEntitlements.load(projectRoot: root)
+            } catch {
+                log("Could not read the extensions' entitlements from the Xcode project: \(error.localizedDescription)", .warning)
+            }
+        }
+        var extensions = 0
         for (i, item) in nested.enumerated() {
             detail(.sign, "\(i + 1)/\(nested.count + 1) \(item.lastPathComponent)")
-            _ = try await Shell.capture("/usr/bin/codesign", ["-f", "-s", "-", item.path])
+            var itemArgs = ["-f", "-s", "-"]
+            if item.pathExtension == "appex" {
+                extensions += 1
+                if let ent = extensionEntitlements[item.lastPathComponent], fm.fileExists(atPath: ent.path) {
+                    itemArgs += ["--entitlements", ent.path]
+                    log("\(item.lastPathComponent) signed with \(ent.path.replacingOccurrences(of: root.path + "/", with: ""))")
+                } else {
+                    log("\(item.lastPathComponent) has no entitlements file; signed without entitlements", .warning)
+                }
+            }
+            _ = try await Shell.capture("/usr/bin/codesign", itemArgs + [item.path])
             try checkCancelled()
         }
         var args = ["-f", "-s", "-"]
         let ent = root.appendingPathComponent(plan.recipe.entitlements)
         if fm.fileExists(atPath: ent.path) { args += ["--entitlements", ent.path] }
         _ = try await Shell.capture("/usr/bin/codesign", args + [app.path])
-        log("Ad-hoc signed \(nested.count) frameworks and Runner.app\(args.count > 3 ? " with \(plan.recipe.entitlements)" : "")")
+        let frameworks = nested.count - extensions
+        let extensionsNote = extensions > 0 ? ", \(extensions) extension\(extensions == 1 ? "" : "s")" : ""
+        log("Ad-hoc signed \(frameworks) frameworks\(extensionsNote) and Runner.app\(args.count > 3 ? " with \(plan.recipe.entitlements)" : "")")
         return .done
     }
 
@@ -596,21 +619,41 @@ public final class ReleaseRun: Identifiable {
 
     private func logEntitlements(of ipa: URL, in work: URL) async {
         let unz = work.appendingPathComponent("unzipped")
+        defer { try? FileManager.default.removeItem(at: unz) }
         guard (try? await Shell.capture("/usr/bin/unzip", ["-o", "-q", ipa.path, "-d", unz.path])) != nil,
               let app = (try? FileManager.default.contentsOfDirectory(at: unz.appendingPathComponent("Payload"), includingPropertiesForKeys: nil))?.first,
-              let xml = try? await Shell.capture("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", app.path]),
-              let start = xml.range(of: "<?xml"),
-              let plist = try? PropertyListSerialization.propertyList(from: Data(xml[start.lowerBound...].utf8), format: nil) as? [String: Any]
+              let plist = await signedEntitlements(of: app)
         else { return }
-        let keys = plist.keys.sorted().map { k -> String in
+        log("Signed entitlements: " + Self.describe(plist))
+        // An extension that lost the app's App Group cannot read what the app shares.
+        let groupsKey = "com.apple.security.application-groups"
+        let appGroups = Set(plist[groupsKey] as? [String] ?? [])
+        let plugins = (try? FileManager.default.contentsOfDirectory(at: app.appendingPathComponent("PlugIns"), includingPropertiesForKeys: nil)) ?? []
+        for appex in plugins.filter({ $0.pathExtension == "appex" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let ext = await signedEntitlements(of: appex) ?? [:]
+            log("\(appex.lastPathComponent): " + (ext.isEmpty ? "no entitlements" : Self.describe(ext)))
+            let missing = appGroups.subtracting(ext[groupsKey] as? [String] ?? [])
+            if !appGroups.isEmpty, missing.count == appGroups.count {
+                log("\(appex.lastPathComponent) has none of the app's App Groups (\(missing.sorted().joined(separator: ", "))); it cannot read the app's shared data.", .warning)
+            }
+        }
+    }
+
+    private func signedEntitlements(of bundle: URL) async -> [String: Any]? {
+        guard let xml = try? await Shell.capture("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", bundle.path]),
+              let start = xml.range(of: "<?xml")
+        else { return nil }
+        return try? PropertyListSerialization.propertyList(from: Data(xml[start.lowerBound...].utf8), format: nil) as? [String: Any]
+    }
+
+    static func describe(_ plist: [String: Any]) -> String {
+        plist.keys.sorted().map { k -> String in
             let short = k.replacingOccurrences(of: "com.apple.developer.", with: "")
             if let a = plist[k] as? [Any] { return "\(short) (\(a.count))" }
             if let s = plist[k] as? String, k == "aps-environment" { return "\(short)=\(s)" }
             if let b = plist[k] as? Bool { return "\(short)=\(b)" }
             return short
-        }
-        log("Signed entitlements: " + keys.joined(separator: ", "))
-        try? FileManager.default.removeItem(at: unz)
+        }.joined(separator: ", ")
     }
 
     private func upload(_ ctx: inout Context) async throws -> StepState {
