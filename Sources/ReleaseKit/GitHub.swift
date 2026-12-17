@@ -471,8 +471,20 @@ public enum CloudWorkflow {
               - name: Pre-sign
                 run: |
                   APP=build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
-                  for f in "$APP"/Frameworks/*.framework "$APP"/Frameworks/*.dylib "$APP"/PlugIns/*.appex; do
+                  for f in "$APP"/Frameworks/*.framework "$APP"/Frameworks/*.dylib; do
                     [ -e "$f" ] && codesign -f -s - "$f"
+                  done
+                  # Each extension keeps its own entitlements (a widget's App Group): export signs with them.
+                  xcodebuild -project ios/Runner.xcodeproj -alltargets -configuration Release -showBuildSettings -json > "$RUNNER_TEMP/settings.json"
+                  for f in "$APP"/PlugIns/*.appex; do
+                    [ -e "$f" ] || continue
+                    ENT=$(python3 -c 'import json, os, sys; ts = json.load(open(sys.argv[1])); print(next((os.path.join(t["buildSettings"]["SRCROOT"], t["buildSettings"]["CODE_SIGN_ENTITLEMENTS"]) for t in ts if t["buildSettings"].get("FULL_PRODUCT_NAME") == sys.argv[2] and t["buildSettings"].get("CODE_SIGN_ENTITLEMENTS")), ""))' "$RUNNER_TEMP/settings.json" "$(basename "$f")")
+                    if [ -n "$ENT" ]; then
+                      codesign -f -s - --entitlements "$ENT" "$f"
+                    else
+                      echo "::warning::$(basename "$f") has no entitlements file; signed without entitlements"
+                      codesign -f -s - "$f"
+                    fi
                   done
                   if [ -f "\(recipe.entitlements)" ]; then
                     codesign -f -s - --entitlements "\(recipe.entitlements)" "$APP"
