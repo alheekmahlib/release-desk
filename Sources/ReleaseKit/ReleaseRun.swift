@@ -895,6 +895,7 @@ public final class ReleaseRun: Identifiable {
         var seen: [String: String] = [:]
         var jobID: Int?
         let began = Date()
+        var saidQueued = false
         do {
             while run.status != "completed" {
                 try await Task.sleep(for: .seconds(8))
@@ -914,6 +915,10 @@ public final class ReleaseRun: Identifiable {
                     case "skipped": log("– \(step.name) skipped")
                     default: break
                     }
+                }
+                if !saidQueued, run.status == "queued", Date().timeIntervalSince(began) > 10 * 60 {
+                    saidQueued = true
+                    log("GitHub still hasn't started this run. If it stays like this, stop it here and try again.", .warning)
                 }
                 let current = s.steps.first { $0.status == "in_progress" }?.name ?? (run.status == "queued" ? "Waiting for a \(cloud.target.runner) runner" : run.status)
                 detail(.cloudBuild, "\(current) · \(Int(Date().timeIntervalSince(began) / 60)) min")
@@ -1073,10 +1078,7 @@ public final class ReleaseRun: Identifiable {
                                                           "-authenticationKeyPath", keyFile.path, "-authenticationKeyID", key.keyID,
                                                           "-authenticationKeyIssuerID", key.issuerID], cwd: root, onLine: outputHandler(.githubRelease))
         try checkCancelled()
-        guard code == 0 else { throw ReleaseError.precondition("xcodebuild could not sign the app with Developer ID. Its output is in the log.") }
-        guard let app = (try? FileManager.default.contentsOfDirectory(at: out, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "app" }) else {
-            throw ReleaseError.precondition("The Developer ID export has no .app")
-        }
+        let app = code == 0 ? try Self.app(in: out) : try await signedHere(archive, into: out)
         let zip = work.appendingPathComponent("app.zip")
         _ = try await Shell.capture("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
         detail(.githubRelease, "Apple is notarizing it")
@@ -1100,6 +1102,31 @@ public final class ReleaseRun: Identifiable {
         let name = (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleExecutable"] as? String) ?? app.deletingPathExtension().lastPathComponent
         let archs = (try? await Shell.capture("/usr/bin/lipo", ["-archs", binaries.appendingPathComponent(name).path]))?.split(whereSeparator: \.isWhitespace).map(String.init) ?? []
         return (zip, archs.count == 1 ? (archs[0] == "x86_64" ? "x64" : archs[0]) : "universal")
+    }
+
+    private static func app(in dir: URL) throws -> URL {
+        guard let app = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "app" }) else {
+            throw ReleaseError.precondition("No .app in \(dir.path)")
+        }
+        return app
+    }
+
+    /// Xcode couldn't: most API keys may not use Apple's cloud certificate for
+    /// Developer ID. The certificate on this Mac signs a copy of the archived app.
+    private func signedHere(_ archive: URL, into out: URL) async throws -> URL {
+        guard let identity = await DeveloperID.identity(team: plan.teamID) else {
+            throw ReleaseError.precondition("The team's API key can't sign with Developer ID, and this Mac has no Developer ID Application certificate for the team. Make one in Xcode, Settings, Accounts, Manage Certificates, then try again.")
+        }
+        log("Xcode can't sign with this team's API key. Signing with the Developer ID certificate on this Mac instead.")
+        let fm = FileManager.default
+        let source = try Self.app(in: archive.appendingPathComponent("Products/Applications"))
+        try? fm.removeItem(at: out)
+        try fm.createDirectory(at: out, withIntermediateDirectories: true)
+        let app = out.appendingPathComponent(source.lastPathComponent)
+        try fm.copyItem(at: source, to: app)
+        let dropped = try await DeveloperID.sign(app, identity: identity)
+        if !dropped.isEmpty { log("Left out, since they need a provisioning profile: \(dropped.joined(separator: ", "))", .warning) }
+        return app
     }
 
     /// notarytool's JSON answer, without any line it prints around it.

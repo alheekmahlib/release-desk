@@ -149,8 +149,18 @@ public actor GitHubClient {
     public func dispatch(_ repo: GitHubRepo, file: String = GitHubClient.workflowFile, ref: String, inputs: [String: String],
                          marker: String) async throws -> WorkflowRun {
         let started = Date()
-        try await send("POST", "/repos/\(repo.fullName)/actions/workflows/\(file)/dispatches",
-                       body: ["ref": .string(ref), "inputs": .object(inputs.mapValues { .string($0) })])
+        let answer = try await send("POST", "/repos/\(repo.fullName)/actions/workflows/\(file)/dispatches",
+                                    body: ["ref": .string(ref), "inputs": .object(inputs.mapValues { .string($0) }), "return_run_details": true])
+        if let id = answer["workflow_run_id"].int {
+            // The run can take a moment to be readable.
+            for _ in 0..<5 {
+                if let run = try? await run(repo, id: id) { return run }
+                try await Task.sleep(for: .seconds(2))
+            }
+            return try await run(repo, id: id)
+        }
+        // A server that doesn't name the run: look for its title. GitHub only
+        // writes that once the run leaves the queue.
         for _ in 0..<40 {
             try await Task.sleep(for: .seconds(3))
             let r = try await send("GET", "/repos/\(repo.fullName)/actions/workflows/\(file)/runs?event=workflow_dispatch&per_page=10")

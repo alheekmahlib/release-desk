@@ -45,7 +45,7 @@ There is also a Flutter version for Windows and Linux in [`desktop/`](desktop). 
 |---|---|---|
 | Android | `<project>-android.apk` | An APK built next to the app bundle and signed with your upload key |
 | Windows (Store without linking) | `<project>-windows-x64.zip` | The built app, zipped with the Visual C++ runtime |
-| macOS | `<project>-macos-universal.zip` | The same archive, signed with Developer ID and notarized by Apple |
+| macOS | `<project>-macos-universal.zip` | The same archive, signed with Developer ID and notarized by Apple. When the team's API key may not use Apple's cloud certificate, the Developer ID certificate on this Mac signs it, without entitlements that need a provisioning profile (like push) |
 | iOS, built on this Mac | `<project>-ios.ipa` | The App Store IPA, kept there only: nobody can install it from GitHub |
 
 iOS builds on GitHub Actions and Windows builds through a linked Partner Center upload from the runner and can't be added. If adding the file fails after the store release went out, the run ends with a warning and not as failed.

@@ -186,7 +186,21 @@ class GitHubClient {
     CancelToken? cancel,
   }) async {
     final started = DateTime.now();
-    await send('POST', '/repos/${repo.fullName}/actions/workflows/$file/dispatches', body: {'ref': ref, 'inputs': inputs});
+    final answer = await send('POST', '/repos/${repo.fullName}/actions/workflows/$file/dispatches', body: {'ref': ref, 'inputs': inputs, 'return_run_details': true});
+    final id = answer['workflow_run_id'].integer;
+    if (id != null) {
+      // The run can take a moment to be readable.
+      for (var i = 0; i < 5; i++) {
+        try {
+          return await run(repo, id);
+        } catch (_) {
+          await (cancel ?? CancelToken()).sleep(const Duration(seconds: 2));
+        }
+      }
+      return run(repo, id);
+    }
+    // A server that doesn't name the run: look for its title. GitHub only
+    // writes that once the run leaves the queue.
     for (var i = 0; i < 40; i++) {
       await (cancel ?? CancelToken()).sleep(const Duration(seconds: 3));
       final r = await send('GET', '/repos/${repo.fullName}/actions/workflows/$file/runs?event=workflow_dispatch&per_page=10');

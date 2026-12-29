@@ -95,6 +95,28 @@ private func plan(_ platform: Platform, cloud: CloudTarget? = nil, release: Bool
     #expect(CloudWorkflow.problem(CloudWorkflow.windowsMSIXYAML(projectDir: ".", flutterVersion: nil), siblings: [], directDownload: true) == nil)
 }
 
+@Test func developerIDCertificateOfTheTeam() {
+    let out = """
+      1) \(String(repeating: "A", count: 40)) "Apple Development: Me (QQQQQQQQQQ)"
+      2) \(String(repeating: "B", count: 40)) "Developer ID Application: Other (OTHERTEAM1)"
+      3) \(String(repeating: "C", count: 40)) "Developer ID Application: Me (MYTEAM1234)"
+         3 valid identities found
+    """
+    #expect(DeveloperID.identity(in: out, team: "MYTEAM1234") == String(repeating: "C", count: 40))
+    #expect(DeveloperID.identity(in: out, team: "NOBODY") == nil)
+    #expect(DeveloperID.identity(in: out, team: nil) == String(repeating: "B", count: 40))
+}
+
+@Test func entitlementsThatNeedAProfileAreLeftOut() {
+    let r = DeveloperID.withoutProfile([
+        "com.apple.application-identifier": "T.a", "com.apple.developer.team-identifier": "T", "com.apple.developer.aps-environment": "development",
+        "com.apple.security.app-sandbox": true, "com.apple.security.application-groups": ["group.a"], "com.apple.security.get-task-allow": true,
+        "keychain-access-groups": ["T.a"],
+    ])
+    #expect(r.kept.keys.sorted() == ["com.apple.security.app-sandbox", "com.apple.security.application-groups"])
+    #expect(r.dropped == ["com.apple.developer.aps-environment", "keychain-access-groups"])
+}
+
 @MainActor @Test func notaryAnswerIsFoundAmongOtherLines() {
     #expect(ReleaseRun.notaryResult("Waiting…\n{\"id\":\"a\",\"status\":\"Accepted\"}\n")["status"].string == "Accepted")
     #expect(ReleaseRun.notaryResult("Error: no key").isNull)
@@ -144,6 +166,9 @@ private final class FakeGitHub: URLProtocol, @unchecked Sendable {
     }
 
     private func answer() -> (Int, JSONValue) {
+        // A run that waits in GitHub's queue: it has no title of its own yet.
+        if request.url!.path.hasSuffix("/dispatches") { return body()["return_run_details"].bool == true ? (200, ["workflow_run_id": 7]) : (204, .null) }
+        if request.url!.path.hasSuffix("/actions/runs/7") { return (200, ["id": 7, "status": "queued", "display_title": "Release Desk Android", "html_url": "https://gh/7"]) }
         let url = request.url!, path = url.path.replacingOccurrences(of: "/repos/me/demo/releases", with: "")
         Self.calls.append("\(request.httpMethod!) \(url.host!)\(path)")
         switch (request.httpMethod!, path) {
@@ -233,6 +258,11 @@ private final class FakeGitHub: URLProtocol, @unchecked Sendable {
         FakeGitHub.race = true
         let r = try await github.findOrCreateRelease(repo, version: "5.7.0", body: "Notes", commit: "abc")
         #expect(!r.created && r.release.tag == "v5.7.0" && FakeGitHub.tags.count == 1)
+    }
+
+    @Test func aQueuedRunIsFoundWithoutItsTitle() async throws {
+        let run = try await FakeGitHub.client().dispatch(repo, file: "release-desk-android.yml", ref: "main", inputs: ["version": "5.7.0"], marker: "rd-1")
+        #expect(run.id == 7 && run.status == "queued")
     }
 
     @Test func aReleaseWithoutTextGetsIt() async throws {
