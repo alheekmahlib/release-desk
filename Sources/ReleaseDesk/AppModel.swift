@@ -161,7 +161,7 @@ final class AppModel {
 
     func msClient(for team: Team) throws -> MicrosoftStoreClient {
         if let c = msClients[team.id] { return c }
-        guard case .partnerCenter(let tenant, let clientID, _) = team.credential else {
+        guard case .partnerCenter(let tenant, let clientID, _) = team.credential, !team.credential.isUnlinked else {
             throw ReleaseError.precondition("\(team.name) is not a Partner Center account")
         }
         let c = MicrosoftStoreClient(tenantID: tenant, clientID: clientID, secret: try Keychain.read(account: team.credential.secretAccount))
@@ -322,7 +322,22 @@ final class AppModel {
 
     // MARK: - Microsoft Store
 
+    /// The identity of an app whose Partner Center account isn't linked; nil for any other app.
+    func unlinkedApp(_ appID: String) -> UnlinkedStoreApp? {
+        guard let team = team(ofApp: appID), team.credential.isUnlinked else { return nil }
+        return team.unlinkedApps?.first { $0.appID == appID }
+    }
+
     func refreshMicrosoft(team: Team) async {
+        if team.credential.isUnlinked {
+            // Nothing to ask Partner Center; the apps are the ones entered by hand.
+            let list = (team.unlinkedApps ?? []).map { ASCApp(id: $0.appID, name: $0.name, bundleID: $0.identityName, sku: "", primaryLocale: "") }
+            for a in list { appTeam[a.id] = team.id }
+            teams[team.id, default: TeamState()].apps = list
+            teams[team.id]?.error = list.isEmpty ? "No apps yet. Add one with its values from Partner Center." : nil
+            teams[team.id]?.refreshed = Date()
+            return
+        }
         teams[team.id, default: TeamState()].loading = true
         defer { teams[team.id]?.loading = false }
         do {
@@ -366,6 +381,29 @@ final class AppModel {
         try Keychain.save(secret, account: credential.secretAccount)
         add(Team(name: teamName, teamID: sellerID, credential: credential), provider: .microsoft, accountID: accountID,
             newAccountName: newAccountName, email: nil)
+    }
+
+    /// Adds a Partner Center account without signing in to it. Nothing goes to the Keychain.
+    func connectUnlinkedMicrosoft(accountID: UUID?, newAccountName: String, teamName: String, app: UnlinkedStoreApp) {
+        var team = Team(name: teamName, teamID: nil, credential: .unlinkedPartnerCenter)
+        team.unlinkedApps = [app]
+        add(team, provider: .microsoft, accountID: accountID, newAccountName: newAccountName, email: nil)
+    }
+
+    /// Saves the apps of an account that isn't linked. `removed` is one that is gone or has a new Store ID.
+    func setUnlinkedApps(_ list: [UnlinkedStoreApp], team: Team, removed: UnlinkedStoreApp? = nil) {
+        for i in workspace.accounts.indices {
+            if let j = workspace.accounts[i].teams.firstIndex(where: { $0.id == team.id }) {
+                workspace.accounts[i].teams[j].unlinkedApps = list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            }
+        }
+        if let removed {
+            workspace.links.removeAll { $0.appID == removed.appID }
+            apps[removed.appID] = nil
+            appTeam[removed.appID] = nil
+        }
+        save()
+        if let t = workspace.team(team.id)?.1 { Task { await refresh(team: t) } }
     }
 
     /// Before Play gives a title, a linked project or the App Store twin names the app.
@@ -510,7 +548,7 @@ final class AppModel {
         let ids = Set(teams[team.id]?.apps.map(\.id) ?? [])
         workspace.links.removeAll { ids.contains($0.appID) }
         for id in ids { apps[id] = nil; appTeam[id] = nil }
-        Keychain.delete(account: team.credential.secretAccount)
+        if !team.credential.isUnlinked { Keychain.delete(account: team.credential.secretAccount) }
         clients[team.id] = nil
         playClients[team.id] = nil
         agcClients[team.id] = nil
@@ -562,7 +600,9 @@ final class AppModel {
         var plan = plan
         plan.cleanUp = cleanBuilds
         let run: ReleaseRun
-        if plan.platform == .windows {
+        if plan.unlinked != nil {
+            run = ReleaseRun(plan: plan, github: github)
+        } else if plan.platform == .windows {
             guard let team = team(ofApp: plan.app.id) else { throw ReleaseError.precondition("No Partner Center account for this app") }
             run = ReleaseRun(plan: plan, microsoft: try msClient(for: team), github: github)
         } else if plan.platform == .android {
@@ -645,7 +685,8 @@ final class AppModel {
         let failed = run.steps.first { if case .failed = $0.state { true } else { false } }
         workspace.runs.insert(RunRecord(id: run.id, appID: run.plan.app.id, appName: run.plan.app.name, version: run.plan.version,
                                         build: run.plan.build, started: run.started ?? Date(), finished: run.finished,
-                                        outcome: run.plan.rehearsal && run.phase == .succeeded ? "rehearsed" : "\(run.phase)",
+                                        outcome: run.phase == .succeeded && run.plan.unlinked != nil ? "built"
+                                            : run.plan.rehearsal && run.phase == .succeeded ? "rehearsed" : "\(run.phase)",
                                         failedStep: failed?.id.title, logPath: run.logFile.path), at: 0)
         if workspace.runs.count > 200 { workspace.runs.removeLast(workspace.runs.count - 200) }
         save()
@@ -664,8 +705,8 @@ final class AppModel {
         let name = "\(run.plan.app.name) \(run.plan.version) (\(run.plan.build))"
         switch run.phase {
         case .succeeded:
-            content.title = run.plan.rehearsal ? "Rehearsal passed" : "Shipped \(name)"
-            content.body = run.plan.rehearsal ? "\(name) built and signed." : run.plan.platform == .windows
+            content.title = run.plan.unlinked != nil ? "\(name) is ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped \(name)"
+            content.body = run.plan.unlinked != nil ? "Upload the MSIX in Partner Center." : run.plan.rehearsal ? "\(name) built and signed." : run.plan.platform == .windows
                 ? "It is in Microsoft Store certification." : (run.plan.platform == .android
                 ? [run.plan.play.map { "It is on Google Play, \($0.track) track." }, run.plan.appGallery.map { _ in "AppGallery is reviewing it." }]
                     .compactMap { $0 }.joined(separator: " ")

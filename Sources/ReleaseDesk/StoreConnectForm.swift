@@ -3,7 +3,7 @@ import ReleaseKit
 import SwiftUI
 
 /// Connect Huawei AppGallery (an API client) or the Microsoft Store (a
-/// Microsoft Entra app in Partner Center). Checks with the store before
+/// Microsoft Entra app in Partner Center, or not linked at all). Checks with the store before
 /// anything is saved; the secret goes to the Keychain.
 struct StoreConnectForm: View {
     let provider: StoreProvider
@@ -15,6 +15,9 @@ struct StoreConnectForm: View {
     @State private var tenantID = ""
     @State private var sellerID = ""
     @State private var packages = ""
+    /// Microsoft: don't sign in to Partner Center; the person uploads what Release Desk builds.
+    @State private var byHand = false
+    @State private var draft = UnlinkedAppDraft()
     @State private var accountChoice: UUID?
     @State private var accountName = ""
     @State private var teamName = ""
@@ -23,6 +26,7 @@ struct StoreConnectForm: View {
     @State private var error: String?
 
     private var isHuawei: Bool { provider == .huawei }
+    private var isUnlinked: Bool { !isHuawei && byHand }
     private var accounts: [Account] { model.workspace.accounts.filter { $0.provider == provider } }
     private var packageList: [String] {
         packages.split(whereSeparator: { ", \n".contains($0) }).map(String.init).filter { $0.contains(".") }
@@ -31,11 +35,31 @@ struct StoreConnectForm: View {
         !clientID.trimmed.isEmpty && !secret.trimmed.isEmpty && (isHuawei || (!tenantID.trimmed.isEmpty && !sellerID.trimmed.isEmpty))
     }
 
+    private var placed: Bool { !teamName.trimmed.isEmpty && (accountChoice != nil || !accountName.trimmed.isEmpty) }
+    private var taken: Bool { model.app(draft.app.appID) != nil }
+
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                if !isHuawei {
+                    Section {
+                        Picker("Partner Center", selection: $byHand.animation(.snappy)) {
+                            Text("Linked").tag(false)
+                            Text("Not linked").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        Text(byHand ? "For an account that can't add a Microsoft Entra app, as many individual accounts can't. Release Desk builds the MSIX, and you upload it in Partner Center."
+                             : "Release Desk uploads the MSIX, writes What's new and sends it for certification. It needs a Microsoft Entra app in Partner Center.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section {
-                    if isHuawei {
+                    if isUnlinked {
+                        Text("Reserve the app's name in Partner Center first. Then open the app, go to Product management → Product identity, and copy these values.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        UnlinkedAppFields(draft: $draft)
+                        if taken { Label("Release Desk already has this Store ID.", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                    } else if isHuawei {
                         Text("In AppGallery Connect go to Users and permissions → API key → Connect API, and create an API client with Project set to N/A and the Administrator or App administrator role. Only the account holder can make one.")
                             .font(.caption).foregroundStyle(.secondary)
                         field("Client ID", $clientID, prompt: "e.g. 1234567890123456789")
@@ -49,7 +73,7 @@ struct StoreConnectForm: View {
                         field("Seller ID", $sellerID, prompt: "e.g. 12345678")
                     }
                 } header: {
-                    Text(isHuawei ? "AppGallery Connect API client" : "Partner Center")
+                    Text(isHuawei ? "AppGallery Connect API client" : isUnlinked ? "First app" : "Partner Center")
                 }
                 if isHuawei {
                     Section("Apps") {
@@ -95,11 +119,17 @@ struct StoreConnectForm: View {
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             HStack {
-                Label("The secret goes to your Keychain, never to a file Release Desk keeps.", systemImage: "lock.fill")
+                Label(isUnlinked ? "Release Desk doesn't sign in to Partner Center." : "The secret goes to your Keychain, never to a file Release Desk keeps.",
+                      systemImage: isUnlinked ? "hand.raised.fill" : "lock.fill")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                if verifiedApps == nil {
+                if isUnlinked {
+                    Button("Add") { connect() }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.glassProminent).tint(Palette.indigo)
+                        .disabled(!draft.filled || draft.app.problem != nil || taken || !placed)
+                } else if verifiedApps == nil {
                     Button("Verify") { Task { await verify() } }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!filled || verifying)
@@ -107,12 +137,13 @@ struct StoreConnectForm: View {
                     Button("Connect") { connect() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.glassProminent).tint(Palette.indigo)
-                        .disabled(teamName.trimmed.isEmpty || (accountChoice == nil && accountName.trimmed.isEmpty))
+                        .disabled(!placed)
                 }
             }
             .padding(20)
         }
         .onAppear { accountChoice = accounts.first?.id }
+        .onChange(of: byHand) { verifiedApps = nil; error = nil }
         .onChange(of: [clientID, secret, tenantID, sellerID, packages]) { verifiedApps = nil; error = nil }
     }
 
@@ -141,7 +172,9 @@ struct StoreConnectForm: View {
 
     private func connect() {
         do {
-            if isHuawei {
+            if isUnlinked {
+                model.connectUnlinkedMicrosoft(accountID: accountChoice, newAccountName: accountName.trimmed, teamName: teamName.trimmed, app: draft.app)
+            } else if isHuawei {
                 try model.connectAppGallery(accountID: accountChoice, newAccountName: accountName.trimmed, teamName: teamName.trimmed,
                                             clientID: clientID.trimmed, secret: secret.trimmed, packages: packageList)
             } else {

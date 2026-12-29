@@ -54,6 +54,8 @@ public struct Team: Codable, Identifiable, Hashable, Sendable {
     /// Play apps added by package name (Play has no list of a developer's
     /// apps unless the Reporting API is on).
     public var packages: [String]?
+    /// Microsoft Store apps of an account that isn't linked, entered by hand.
+    public var unlinkedApps: [UnlinkedStoreApp]?
 
     public init(name: String, teamID: String?, credential: Credential) {
         self.name = name
@@ -72,6 +74,12 @@ public enum Credential: Codable, Hashable, Sendable {
     /// A Microsoft Entra app added to Partner Center as Manager; the client secret is the secret.
     case partnerCenter(tenantID: String, clientID: String, sellerID: String)
 
+    /// A Partner Center account Release Desk can't sign in to: it builds the
+    /// MSIX and the person uploads it. Kept as an empty `partnerCenter` rather
+    /// than a new case, so that earlier versions can still read workspace.json.
+    public static let unlinkedPartnerCenter = Credential.partnerCenter(tenantID: "", clientID: "", sellerID: "")
+    public var isUnlinked: Bool { self == Self.unlinkedPartnerCenter }
+
     public var secretAccount: String {
         switch self {
         case .appStoreConnectKey(let keyID, _): "asc:\(keyID)"
@@ -88,6 +96,7 @@ public enum Credential: Codable, Hashable, Sendable {
         case .playServiceAccount(let email): email
         case .googleUser(let email): "Signed in as \(email)"
         case .agcClient(let id): "API client \(id)"
+        case .partnerCenter where isUnlinked: "Not linked, you upload the MSIX"
         case .partnerCenter(_, _, let seller): "Seller \(seller)"
         }
     }

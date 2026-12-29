@@ -96,8 +96,9 @@ struct LaunchConsole: View {
                     Button { copyToPasteboard(link) } label: { Label("Copy TestFlight link", systemImage: "link") }
                         .buttonStyle(.glass).controlSize(.large)
                 }
+                if run.phase == .succeeded, let app = run.plan.unlinked { UploadByHandActions(run: run, app: app) }
                 Button { NSWorkspace.shared.activateFileViewerSelecting([run.ipa ?? run.logFile]) } label: {
-                    Label(run.ipa == nil ? "Show log" : (run.plan.platform == .ios ? "Show IPA" : run.plan.platform == .macos ? "Show PKG" : "Show bundle"), systemImage: "folder")
+                    Label(run.ipa == nil ? "Show log" : (run.plan.platform == .ios ? "Show IPA" : run.plan.platform == .macos ? "Show PKG" : run.plan.unlinked != nil ? "Show MSIX" : "Show bundle"), systemImage: "folder")
                 }
                 .buttonStyle(.glass).controlSize(.large)
                 if run.phase == .failed || run.phase == .cancelled {
@@ -128,7 +129,7 @@ struct PhaseBadge: View {
         let (text, color): (String, Color) = switch run.phase {
         case .ready: ("Ready", .secondary)
         case .running: (run.current.map { "\($0.title)…" } ?? "Starting…", Palette.cyan)
-        case .succeeded: (run.plan.rehearsal ? "Rehearsal passed" : "Shipped", Palette.mint)
+        case .succeeded: (run.plan.unlinked != nil ? "Ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped", Palette.mint)
         case .failed: ("Stopped at \(run.steps.first { if case .failed = $0.state { true } else { false } }?.id.title ?? "a step")", Palette.ember)
         case .cancelled: ("Cancelled", .secondary)
         }

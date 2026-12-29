@@ -65,6 +65,7 @@ struct HistoryRow: View {
     private var outcome: some View {
         switch record.outcome {
         case "succeeded": Label("Shipped", systemImage: "checkmark.circle.fill").foregroundStyle(Palette.mint)
+        case "built": Label("Built, upload by hand", systemImage: "shippingbox.fill").foregroundStyle(Palette.cyan)
         case "rehearsed": Label("Rehearsed", systemImage: "theatermasks.fill").foregroundStyle(Palette.violet)
         case "failed": Label("Stopped at \(record.failedStep ?? "?")", systemImage: "xmark.octagon.fill").foregroundStyle(Palette.ember)
         default: Label("Cancelled", systemImage: "stop.circle").foregroundStyle(.secondary)

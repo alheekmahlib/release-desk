@@ -150,6 +150,7 @@ struct AppCard: View {
                     }
                     HStack {
                         if let s = m?.pendingStatus ?? m?.lastStatus { StatePillText(text: describeMicrosoft(s).label, tone: describeMicrosoft(s).tone) }
+                        else if model.unlinkedApp(app.id) != nil { Text("Not linked, you upload").font(.caption).foregroundStyle(.secondary) }
                         else { Text(m?.firstPublished == nil ? "Not published yet" : "Published").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
                     }
@@ -291,10 +292,11 @@ struct TeamView: View {
                             .disabled(state?.loading == true)
                         Button(role: .destructive) { confirmRemove = true } label: { Label("Remove", systemImage: "trash") }
                             .buttonStyle(.glass)
-                            .help("Forget this team and delete its key from the Keychain")
+                            .help(team.credential.isUnlinked ? "Forget this account" : "Forget this team and delete its key from the Keychain")
                     }
                     if let e = state?.error { Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
                     if team.credential.takesPackages { PackagesEditor(team: team) }
+                    if team.credential.isUnlinked { UnlinkedAppsEditor(team: team) }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 400), spacing: 14)], spacing: 14) {
                         ForEach(state?.apps ?? []) { AppCard(app: $0) }
                     }
@@ -303,9 +305,10 @@ struct TeamView: View {
             }
             .background(alignment: .top) { AmbientGlow(url: nil).frame(height: 380) }
             .confirmationDialog("Remove \(team.name)?", isPresented: $confirmRemove) {
-                Button("Remove team and its key", role: .destructive) { model.remove(team: team) }
+                Button(team.credential.isUnlinked ? "Remove account" : "Remove team and its key", role: .destructive) { model.remove(team: team) }
             } message: {
-                Text("Release Desk forgets this team, its apps' project folders, and deletes its key from your Keychain. Nothing changes on the store.")
+                Text(team.credential.isUnlinked ? "Release Desk forgets this account, its apps and their project folders. Nothing changes on the store."
+                     : "Release Desk forgets this team, its apps' project folders, and deletes its key from your Keychain. Nothing changes on the store.")
             }
         } else {
             ContentUnavailableView("Team not found", systemImage: "questionmark.folder")

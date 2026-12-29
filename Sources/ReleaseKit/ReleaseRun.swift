@@ -156,6 +156,9 @@ public struct ReleasePlan: Sendable {
     public var appGallery: AGCTarget?
     /// Windows: the Microsoft Store app.
     public var microsoft: MSTarget?
+    /// Windows, when Partner Center isn't linked: the app's identity. The run
+    /// ends with an MSIX to upload by hand.
+    public var unlinked: UnlinkedStoreApp?
     /// Resume: skip the steps before this one (iOS: only `.processing`).
     public var startAt: StepID?
     public var app: ASCApp
@@ -236,7 +239,7 @@ public final class ReleaseRun: Identifiable {
         self.microsoft = microsoft
         self.github = github
         steps = StepID.steps(for: plan.platform, cloud: plan.cloud != nil)
-            .filter { ($0 != .playRelease || plan.play != nil) && ($0 != .agcRelease || plan.appGallery != nil) }
+            .filter { ($0 != .playRelease || plan.play != nil) && ($0 != .agcRelease || plan.appGallery != nil) && ($0 != .msSubmit || plan.unlinked == nil) }
             .map { RunStep(id: $0) }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let safe = plan.app.name.replacingOccurrences(of: "/", with: "-")
@@ -320,7 +323,7 @@ public final class ReleaseRun: Identifiable {
         log("Release \(plan.app.name) \(plan.version) (\(plan.build)) from \(plan.projectRoot.path)")
         if plan.rehearsal { log("Rehearsal: stops after export, nothing is uploaded.", .warning) }
 
-        let order: [(StepID, (inout Context) async throws -> StepState)] = plan.cloud?.target == .windows ? [
+        let order: [(StepID, (inout Context) async throws -> StepState)] = plan.cloud?.target.isWindows == true ? [
             (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.msSubmit, submitToMicrosoft),
         ] : plan.cloud?.target == .android ? [
             (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.playRelease, releaseToPlay), (.agcRelease, releaseToAppGallery),
@@ -370,7 +373,7 @@ public final class ReleaseRun: Identifiable {
             finish(.cancelled)
         } else {
             if plan.cleanUp { cleanUp() }
-            log(plan.rehearsal ? "Rehearsal finished. The \(plan.platform == .ios ? "IPA" : plan.platform == .macos ? "PKG" : "bundle") is ready at \(ipa?.path ?? "?")." : "Shipped \(plan.app.name) \(plan.version) (\(plan.build)).", .success)
+            log(plan.unlinked != nil ? "The MSIX is ready at \(ipa?.path ?? "?"). Upload it in Partner Center." : plan.rehearsal ? "Rehearsal finished. The \(plan.platform == .ios ? "IPA" : plan.platform == .macos ? "PKG" : "bundle") is ready at \(ipa?.path ?? "?")." : "Shipped \(plan.app.name) \(plan.version) (\(plan.build)).", .success)
             finish(.succeeded)
         }
     }
@@ -401,6 +404,8 @@ public final class ReleaseRun: Identifiable {
         if plan.platform.isApple, plan.cloud == nil {
             targets += BuildCleanup.oldBuilds(in: root, platform: plan.platform == .macos ? "macos" : "ios",
                                               keep: "\(plan.version)-\(plan.build)", busy: busy)
+        } else if plan.unlinked != nil {
+            targets += BuildCleanup.oldBuilds(in: root, platform: "windows", keep: "\(plan.version)-\(plan.build)", busy: busy)
         }
         guard !targets.isEmpty else { return }
         let result = BuildCleanup.remove(targets)
@@ -803,6 +808,8 @@ public final class ReleaseRun: Identifiable {
             }
         } else if cloud.target == .windows {
             try await checkMicrosoft()
+        } else if cloud.target == .windowsMSIX {
+            try await checkUnlinked(cloud.repo, github: github)
         } else {
             try await checkAndroidStores()
         }
@@ -810,12 +817,14 @@ public final class ReleaseRun: Identifiable {
         guard try await github.hasWorkflow(cloud.repo, file: cloud.target.workflowFile) else {
             throw ReleaseError.precondition("\(cloud.target.workflowFile) is not on \(cloud.repo.fullName)'s default branch yet. Add it from the Ship screen and push it.")
         }
-        let present = try await github.secretsPresent(cloud.repo)
-        let missing = cloud.target.secretNames.filter { !present.contains($0) }
-        guard missing.isEmpty else {
-            throw ReleaseError.precondition("The repository has no \(missing.joined(separator: ", ")) secret yet. Set them from the Ship screen.")
+        if !cloud.target.secretNames.isEmpty {
+            let present = try await github.secretsPresent(cloud.repo)
+            let missing = cloud.target.secretNames.filter { !present.contains($0) }
+            guard missing.isEmpty else {
+                throw ReleaseError.precondition("The repository has no \(missing.joined(separator: ", ")) secret yet. Set them from the Ship screen.")
+            }
         }
-        log("Workflow and secrets are in place", .success)
+        log(cloud.target.secretNames.isEmpty ? "The workflow is in place" : "Workflow and secrets are in place", .success)
         if !plan.rehearsal, plan.recipe.writeBuildNumber, let project = try? FlutterProject.inspect(root, recipe: plan.recipe),
            project.version != plan.version || project.buildNumber != plan.build {
             try project.writeVersion(plan.version, build: plan.build)
@@ -889,6 +898,13 @@ public final class ReleaseRun: Identifiable {
             log("Built on GitHub: \(aab.lastPathComponent) · \(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))", .success)
             return .done
         }
+        if cloud.target == .windowsMSIX {
+            detail(.cloudBuild, "Downloading the MSIX")
+            let msix = try await keepMSIX(cloud.repo, github: github, runID: run.id)
+            ipa = msix
+            detail(.cloudBuild, msix.lastPathComponent)
+            return .done
+        }
         if cloud.target == .windows {
             log(plan.rehearsal ? "Built the MSIX on GitHub (not uploaded)" : "Built the MSIX on GitHub and uploaded it to a draft submission", .success)
             return .done
@@ -916,6 +932,48 @@ public final class ReleaseRun: Identifiable {
             throw ReleaseError.precondition("\(app.name) has never been published. Its first submission has to be made in Partner Center.")
         }
         log("Microsoft Store: \(app.name) (\(app.id))\(app.pendingSubmissionID != nil ? ", a draft submission exists and will be replaced" : "")")
+    }
+
+    /// Before an MSIX build for an account that isn't linked: the version can
+    /// go to the Store, and the pushed pubspec.yaml has this app's identity
+    /// (the runner builds what is on GitHub, not what is on this Mac).
+    private func checkUnlinked(_ repo: GitHubRepo, github: GitHubClient) async throws {
+        guard let app = plan.unlinked else { throw ReleaseError.precondition("No Microsoft Store identity for this app") }
+        if let problem = app.problem ?? MSIXConfig.versionProblem(plan.version) { throw ReleaseError.precondition(problem) }
+        let path = (repo.projectDir == "." ? "" : repo.projectDir + "/") + "pubspec.yaml"
+        guard let pubspec = try await github.file(repo, path: path) else {
+            throw ReleaseError.precondition("\(path) is not on \(repo.fullName)'s default branch.")
+        }
+        let problems = MSIXConfig.problems(in: pubspec, for: app)
+        guard problems.isEmpty else {
+            throw ReleaseError.precondition("pubspec.yaml on GitHub isn't ready for the Store: \(problems.joined(separator: "; ")). Fix it from the Ship screen, commit and push it.")
+        }
+        log("Microsoft Store: \(app.name) (\(app.storeID)), not linked. You upload the MSIX in Partner Center.")
+    }
+
+    /// Downloads the run's MSIX into the project's build folder, with What's new next to it.
+    private func keepMSIX(_ repo: GitHubRepo, github: GitHubClient, runID: Int) async throws -> URL {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("ReleaseDesk-msix-\(runID)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        _ = try await github.downloadArtifact(repo, runID: runID, name: CloudTarget.msixArtifact, into: tmp)
+        guard let built = fm.enumerator(at: tmp, includingPropertiesForKeys: nil)?
+            .compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "msix" }) else {
+            throw ReleaseError.precondition("The artifact has no .msix file.")
+        }
+        let dir = root.appendingPathComponent("build/windows/release-desk/\(plan.version)-\(plan.build)", isDirectory: true)
+        claim(dir)
+        try? fm.removeItem(at: dir)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let msix = dir.appendingPathComponent("\(plan.app.name.replacingOccurrences(of: "/", with: "-")) \(plan.version).0.msix")
+        try fm.moveItem(at: built, to: msix)
+        if !plan.whatsNew.isEmpty {
+            let text = plan.whatsNew.sorted { $0.key < $1.key }.map { "[\($0.key)]\n\($0.value)" }.joined(separator: "\n\n")
+            try? (text + "\n").write(to: dir.appendingPathComponent("What's new.txt"), atomically: true, encoding: .utf8)
+        }
+        let size = (try? fm.attributesOfItem(atPath: msix.path)[.size] as? Int).flatMap { $0 } ?? 0
+        log("Built on GitHub: \(msix.lastPathComponent) · \(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))", .success)
+        return msix
     }
 
     private func submitToMicrosoft(_ ctx: inout Context) async throws -> StepState {

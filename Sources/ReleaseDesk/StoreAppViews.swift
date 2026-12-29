@@ -107,7 +107,7 @@ struct MSAppDetailView: View {
                         .font(.callout)
                     }
                 } links: {
-                    Link(destination: URL(string: "https://partner.microsoft.com/dashboard/products/\(storeID)/overview")!) {
+                    Link(destination: partnerCenterURL(storeID)) {
                         Label("Partner Center", systemImage: "arrow.up.right.square")
                     }
                     Link(destination: URL(string: "https://apps.microsoft.com/detail/\(storeID)")!) {
@@ -115,6 +115,7 @@ struct MSAppDetailView: View {
                     }
                 }
                 if let e = state.error { Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                if let unlinked = model.unlinkedApp(app.id) { UnlinkedAppSection(app: unlinked) }
                 if let m = state.ms {
                     VStack(alignment: .leading, spacing: 10) {
                         SectionHeader(title: "Listing languages", subtitle: "\(m.listingLanguages.count)", symbol: "globe")

@@ -5,6 +5,7 @@ import SwiftUI
 /// Ship a Flutter Windows app to the Microsoft Store: a GitHub Windows runner
 /// builds the MSIX with Microsoft's Store CLI and uploads it to a draft
 /// submission; Release Desk writes What's new and commits it for certification.
+/// When Partner Center isn't linked, the run ends with an MSIX to upload by hand.
 struct WindowsShipComposer: View {
     let app: ASCApp
     let link: ProjectLink
@@ -27,9 +28,16 @@ struct WindowsShipComposer: View {
     @State private var cloudReady = false
     @State private var msixConfig: Bool?
     @State private var storeIDInPubspec: String?
+    /// Not linked: what pubspec.yaml still lacks for the Store.
+    @State private var problems: [String] = []
+    @State private var wrotePubspec = false
+    @State private var setupError: String?
 
     private var storeID: String { String(app.id.dropFirst("msstore:".count)) }
     private var state: AppState { model.apps[app.id] ?? AppState() }
+    /// Set when Partner Center isn't linked.
+    private var unlinked: UnlinkedStoreApp? { model.unlinkedApp(app.id) }
+    private var versionProblem: String? { unlinked == nil || version.isEmpty ? nil : MSIXConfig.versionProblem(version) }
     private var recipe: IOSRecipe { model.workspace.link(for: app.id)?.recipe ?? link.recipe }
     /// Languages the Store listing has; What's new can only go into those.
     private var listingLanguages: [String] { state.ms?.listingLanguages ?? [] }
@@ -37,7 +45,7 @@ struct WindowsShipComposer: View {
         let chosen = recipe.msLocales ?? (listingLanguages.isEmpty ? ["en-us"] : Array(listingLanguages.prefix(2)))
         return chosen
     }
-    private var ready: Bool { project != nil && msixConfig == true && cloudReady && model.activeRun(for: app.id) == nil && !version.isEmpty }
+    private var ready: Bool { project != nil && msixConfig == true && cloudReady && model.activeRun(for: app.id) == nil && !version.isEmpty && versionProblem == nil }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -50,16 +58,18 @@ struct WindowsShipComposer: View {
                         VStack(spacing: 20) {
                             releaseCard
                             storeSetupCard
-                            CloudBuildCard(app: app, link: link, target: .windows, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
-                            rolloutCard
-                            rehearsalCard
+                            CloudBuildCard(app: app, link: link, target: unlinked == nil ? .windows : .windowsMSIX, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
+                            if unlinked == nil {
+                                rolloutCard
+                                rehearsalCard
+                            }
                         }
                         .frame(width: 420)
                         NotesEditor(title: "What's new", symbol: "text.bubble.fill", limit: 1500,
                                     available: Array(Set(StoreLanguages.microsoft + listingLanguages)),
                                     locales: Binding(get: { locales }, set: { v in model.updateRecipe(appID: app.id) { $0.msLocales = v } }),
                                     notes: $notes,
-                                    footer: "Written into the new submission before it goes to certification. A language the listing does not have yet is added as a copy of the English listing (description and images stay in English until you translate them in Partner Center).")
+                                    footer: unlinked != nil ? "Release Desk can't write this into the Store. It saves it next to the MSIX, and you copy it into the submission in Partner Center." : "Written into the new submission before it goes to certification. A language the listing does not have yet is added as a copy of the English listing (description and images stay in English until you translate them in Partner Center).")
                     }
                 }
                 .padding(.horizontal, 32).padding(.top, 26).padding(.bottom, 120)
@@ -69,11 +79,12 @@ struct WindowsShipComposer: View {
         .background(alignment: .top) { AmbientGlow(url: model.iconURL(app.id), intensity: 0.45).frame(height: 460) }
         .task(id: link.path) { await load() }
         .onChange(of: notes) { Drafts.save(notes, for: app.id) }
-        .alert(rehearsal ? "Rehearse \(privacy ? "this app" : app.name) \(version)?" : "Send \(privacy ? "this app" : app.name) \(version) to the Microsoft Store?", isPresented: $confirming) {
-            Button(rehearsal ? "Rehearse" : "Send") { launch() }
+        .alert(unlinked != nil ? "Build \(privacy ? "this app" : app.name) \(version) for the Microsoft Store?" : rehearsal ? "Rehearse \(privacy ? "this app" : app.name) \(version)?" : "Send \(privacy ? "this app" : app.name) \(version) to the Microsoft Store?", isPresented: $confirming) {
+            Button(unlinked != nil ? "Build" : rehearsal ? "Rehearse" : "Send") { launch() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(rehearsal ? "A GitHub Windows runner builds the MSIX. Nothing is uploaded."
+            Text(unlinked != nil ? "A GitHub Windows runner builds the MSIX (\(version).0) from the default branch, and Release Desk downloads it. You upload it in Partner Center."
+                 : rehearsal ? "A GitHub Windows runner builds the MSIX. Nothing is uploaded."
                  : "A GitHub Windows runner builds the MSIX (\(version).0) and uploads it to a new submission. Release Desk writes What's new and sends it for certification\(gradual ? ", rolling out to \(Int(rollout))% at first" : "").")
         }
     }
@@ -106,7 +117,8 @@ struct WindowsShipComposer: View {
                     .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
             }
             Text("The package version is \(version.isEmpty ? "x.y.z" : version).0. Each Store release needs a higher one than the last.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let versionProblem { Label(versionProblem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
         }
         .card()
     }
@@ -120,7 +132,9 @@ struct WindowsShipComposer: View {
                     .foregroundStyle(msixConfig == true ? Palette.mint : .secondary)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("msix_config in pubspec.yaml").font(.callout)
-                    if msixConfig == false {
+                    if let unlinked {
+                        unlinkedSetup(unlinked)
+                    } else if msixConfig == false {
                         Text("Run this once in the project, then commit pubspec.yaml and push. It adds the msix package and the Store identity.")
                             .font(.caption).foregroundStyle(.secondary)
                         HStack {
@@ -138,6 +152,31 @@ struct WindowsShipComposer: View {
             }
         }
         .card()
+    }
+
+    /// Without the Store CLI, Release Desk writes msix_config itself from the values in Partner Center.
+    @ViewBuilder
+    private func unlinkedSetup(_ store: UnlinkedStoreApp) -> some View {
+        if msixConfig == false {
+            Text("Not ready: \(problems.joined(separator: "; ")).").font(.caption).foregroundStyle(.secondary)
+            Button("Write to pubspec.yaml") { writeSetup(store) }.buttonStyle(.glass).controlSize(.small)
+        } else if wrotePubspec {
+            Text("Written. Commit pubspec.yaml and push it, since GitHub builds what is on the default branch.").font(.caption).foregroundStyle(.secondary)
+        }
+        if let setupError { Text(setupError).font(.caption).foregroundStyle(.orange) }
+    }
+
+    private func writeSetup(_ store: UnlinkedStoreApp) {
+        let file = link.url.appendingPathComponent("pubspec.yaml")
+        do {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            try MSIXConfig.adding(store, to: text).write(to: file, atomically: true, encoding: .utf8)
+            wrotePubspec = true
+            setupError = nil
+        } catch {
+            setupError = error.localizedDescription
+        }
+        checkProject()
     }
 
     private var rolloutCard: some View {
@@ -174,13 +213,13 @@ struct WindowsShipComposer: View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) { Text(app.name).sensitive(); Text(version.isEmpty ? "" : "\(version).0") }.font(.headline.monospacedDigit())
-                Text(rehearsal ? "Rehearsal · build on GitHub" : "GitHub build → submission → certification\(gradual ? " · \(Int(rollout))%" : "")")
+                Text(unlinked != nil ? "GitHub build → MSIX on this Mac → you upload it" : rehearsal ? "Rehearsal · build on GitHub" : "GitHub build → submission → certification\(gradual ? " · \(Int(rollout))%" : "")")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if let launchError { Text(launchError).font(.caption).foregroundStyle(Palette.ember).lineLimit(2) }
             Button { confirming = true } label: {
-                Label(rehearsal ? "Rehearse" : "Launch", systemImage: rehearsal ? "play.circle" : "paperplane.fill")
+                Label(unlinked != nil ? "Build MSIX" : rehearsal ? "Rehearse" : "Launch", systemImage: unlinked != nil ? "shippingbox.fill" : rehearsal ? "play.circle" : "paperplane.fill")
                     .font(.headline).padding(.horizontal, 18).padding(.vertical, 6)
             }
             .buttonStyle(.glassProminent)
@@ -196,7 +235,12 @@ struct WindowsShipComposer: View {
 
     private func checkProject() {
         let text = (try? String(contentsOf: link.url.appendingPathComponent("pubspec.yaml"), encoding: .utf8)) ?? ""
-        msixConfig = text.contains("msix_config:")
+        if let unlinked {
+            problems = MSIXConfig.problems(in: text, for: unlinked)
+            msixConfig = problems.isEmpty
+        } else {
+            msixConfig = text.contains("msix_config:")
+        }
         storeIDInPubspec = text.split(separator: "\n").first { $0.contains("msstore_appId:") }
             .map { $0.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) } ?? "" }
     }
@@ -222,8 +266,8 @@ struct WindowsShipComposer: View {
         var plan = ReleasePlan(app: app, projectRoot: project.root, version: version, build: build, recipe: recipe,
                                teamID: nil, groups: [], whatsNew: notes.notes(in: locales), submitForReview: false, rehearsal: rehearsal)
         plan.platform = .windows
-        plan.cloud = CloudBuild(repo: repo, target: .windows)
-        plan.microsoft = MSTarget(appID: storeID, rollout: percent)
+        plan.cloud = CloudBuild(repo: repo, target: unlinked == nil ? .windows : .windowsMSIX)
+        if let unlinked { plan.unlinked = unlinked } else { plan.microsoft = MSTarget(appID: storeID, rollout: percent) }
         do {
             _ = try model.launch(plan)
             if !rehearsal { Drafts.clear(for: app.id) }

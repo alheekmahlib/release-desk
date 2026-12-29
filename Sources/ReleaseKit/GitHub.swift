@@ -98,6 +98,17 @@ public actor GitHubClient {
         try await send("GET", "/repos/\(repo.fullName)")["default_branch"].string ?? "main"
     }
 
+    /// A text file on the default branch, or nil when it isn't there.
+    public func file(_ repo: GitHubRepo, path: String) async throws -> String? {
+        let escaped = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+        do {
+            let content = try await send("GET", "/repos/\(repo.fullName)/contents/\(escaped)")["content"].string ?? ""
+            return Data(base64Encoded: content, options: .ignoreUnknownCharacters).map { String(decoding: $0, as: UTF8.self) }
+        } catch let e as ReleaseError where e.httpStatus == 404 {
+            return nil
+        }
+    }
+
     /// Whether the workflow is on the default branch (needed to run it).
     public func hasWorkflow(_ repo: GitHubRepo, file: String = GitHubClient.workflowFile) async throws -> Bool {
         do {
@@ -196,12 +207,17 @@ public actor GitHubClient {
 /// The cloud builds Release Desk can run on GitHub Actions.
 public enum CloudTarget: String, Sendable, Codable {
     case ios, android, windows
+    /// The Windows app as an MSIX to upload by hand, for a Partner Center account that isn't linked.
+    case windowsMSIX
+
+    public var isWindows: Bool { self == .windows || self == .windowsMSIX }
 
     public var workflowFile: String {
         switch self {
         case .ios: "release-desk-ios.yml"
         case .android: "release-desk-android.yml"
         case .windows: "release-desk-windows.yml"
+        case .windowsMSIX: "release-desk-windows-msix.yml"
         }
     }
 
@@ -210,7 +226,7 @@ public enum CloudTarget: String, Sendable, Codable {
         switch self {
         case .ios: "macOS"
         case .android: "Linux"
-        case .windows: "Windows"
+        case .windows, .windowsMSIX: "Windows"
         }
     }
 
@@ -219,17 +235,21 @@ public enum CloudTarget: String, Sendable, Codable {
         case .ios: ["ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_PRIVATE_KEY"]
         case .android: ["ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"]
         case .windows: ["MS_TENANT_ID", "MS_SELLER_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET"]
+        case .windowsMSIX: []
         }
     }
 
     /// The artifact the Android workflow leaves for Release Desk to upload to Play.
     public static let androidArtifact = "release-desk-aab"
+    /// The artifact with the MSIX to upload by hand.
+    public static let msixArtifact = "release-desk-msix"
 
     public func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?) -> String {
         switch self {
         case .ios: CloudWorkflow.yaml(projectDir: projectDir, recipe: recipe, teamID: teamID, flutterVersion: flutterVersion)
         case .android: CloudWorkflow.androidYAML(projectDir: projectDir, flutterVersion: flutterVersion)
         case .windows: CloudWorkflow.windowsYAML(projectDir: projectDir, flutterVersion: flutterVersion)
+        case .windowsMSIX: CloudWorkflow.windowsMSIXYAML(projectDir: projectDir, flutterVersion: flutterVersion)
         }
     }
 }
@@ -400,6 +420,75 @@ public enum CloudWorkflow {
                   $publish = @("publish", ".", "-i", "release-desk-msix", "-v", "--noCommit")
                   if ([int]"${{ inputs.rollout }}" -gt 0) { $publish += @("--packageRolloutPercentage", "${{ inputs.rollout }}") }
                   msstore @publish
+
+        """
+    }
+
+    /// Builds the Flutter Windows app as a Store MSIX and leaves it as an
+    /// artifact. It needs no Partner Center credential: the person uploads it,
+    /// and the Store signs it.
+    public static func windowsMSIXYAML(projectDir: String, flutterVersion: String?) -> String {
+        let flutter = flutterVersion.map { "          flutter-version: \($0)" } ?? "          channel: stable"
+        return """
+        # Written by Release Desk. Builds the Windows app as a Microsoft Store MSIX on a
+        # GitHub runner and keeps it as the release-desk-msix artifact. Release Desk
+        # downloads it, and you upload it in Partner Center. The Store signs it.
+        # Needs the msix package and msix_config in pubspec.yaml. It uses no secrets.
+        name: Release Desk Windows MSIX
+        run-name: Release Desk Windows MSIX ${{ inputs.version }} (${{ inputs.build }}) ${{ inputs.release_desk_id }}
+
+        on:
+          workflow_dispatch:
+            inputs:
+              version:
+                description: Version (x.y.z); the package gets x.y.z.0
+                required: true
+              build:
+                description: Build number
+                required: true
+              release_desk_id:
+                description: Set by Release Desk to find this run
+                required: false
+                default: ""
+
+        permissions:
+          contents: read
+
+        jobs:
+          windows:
+            runs-on: windows-latest
+            timeout-minutes: 60
+            defaults:
+              run:
+                working-directory: \(projectDir)
+            steps:
+              - name: Check out
+                uses: actions/checkout@v4
+
+              - name: Set up Flutter
+                uses: subosito/flutter-action@v2
+                with:
+        \(flutter)
+                  cache: true
+
+              - name: Get packages
+                run: flutter pub get
+
+              - name: Build the Windows app
+                run: flutter build windows --release --build-name "${{ inputs.version }}" --build-number "${{ inputs.build }}"
+
+              - name: Package the MSIX
+                run: |
+                  New-Item -ItemType Directory -Force release-desk-msix | Out-Null
+                  dart run msix:create --store --build-windows false --version "${{ inputs.version }}.0" --output-path release-desk-msix --output-name release-desk
+
+              - name: Keep the MSIX
+                uses: actions/upload-artifact@v4
+                with:
+                  name: release-desk-msix
+                  path: \(projectDir == "." ? "" : projectDir + "/")release-desk-msix/release-desk.msix
+                  if-no-files-found: error
+                  retention-days: 3
 
         """
     }

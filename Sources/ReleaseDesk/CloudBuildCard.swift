@@ -24,7 +24,7 @@ struct CloudBuildCard: View {
     @State private var confirmSecrets = false
     @State private var flutterVersion: String?
 
-    private var secretsOK: Bool { ghSecrets.map { s in target.secretNames.allSatisfy(s.contains) } ?? false }
+    private var secretsOK: Bool { target.secretNames.isEmpty || ghSecrets.map { s in target.secretNames.allSatisfy(s.contains) } ?? false }
     private var missingSecrets: [String] { ghSecrets.map { s in target.secretNames.filter { !s.contains($0) } } ?? [] }
 
     private var secretsButton: String {
@@ -32,6 +32,7 @@ struct CloudBuildCard: View {
         case .ios: "Set from this team's key"
         case .android: "Set from the upload key"
         case .windows: "Set from Partner Center"
+        case .windowsMSIX: ""
         }
     }
 
@@ -40,15 +41,16 @@ struct CloudBuildCard: View {
         case .ios: "A GitHub macOS runner archives, signs and uploads; this Mac does the TestFlight steps. macOS minutes on private repositories cost more than Linux ones."
         case .android: "A GitHub Linux runner builds and signs the app bundle; Release Desk downloads it and releases it. No store credential goes to GitHub."
         case .windows: "A Mac can't build Windows apps, so a GitHub Windows runner builds the MSIX with Microsoft's Store CLI and uploads it to a draft submission; Release Desk then writes What's new and sends it for certification."
+        case .windowsMSIX: "A Mac can't build Windows apps, so a GitHub Windows runner builds the MSIX and Release Desk downloads it to this Mac. It needs no secrets: you upload the MSIX, and the Store signs it."
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(target == .windows ? "Build on GitHub" : "Build on", systemImage: target == .windows ? "cloud" : "hammer").font(.headline)
+                Label(target.isWindows ? "Build on GitHub" : "Build on", systemImage: target.isWindows ? "cloud" : "hammer").font(.headline)
                 Spacer()
-                if target != .windows {
+                if !target.isWindows {
                     Picker("Build on", selection: $onGitHub.animation(.snappy)) {
                         Text("This Mac").tag(false)
                         Text("GitHub Actions").tag(true)
@@ -78,11 +80,13 @@ struct CloudBuildCard: View {
                             .buttonStyle(.glass).controlSize(.small)
                         }
                     }
-                    checkRow(ok: secretsOK, title: "Secrets " + target.secretNames.joined(separator: ", "),
-                             hint: missingSecrets.isEmpty ? nil : "Missing: \(missingSecrets.joined(separator: ", "))") {
-                        if ghSecrets != nil && !secretsOK {
-                            Button(secretsButton) { confirmSecrets = true }
-                                .buttonStyle(.glass).controlSize(.small)
+                    if !target.secretNames.isEmpty {
+                        checkRow(ok: secretsOK, title: "Secrets " + target.secretNames.joined(separator: ", "),
+                                 hint: missingSecrets.isEmpty ? nil : "Missing: \(missingSecrets.joined(separator: ", "))") {
+                            if ghSecrets != nil && !secretsOK {
+                                Button(secretsButton) { confirmSecrets = true }
+                                    .buttonStyle(.glass).controlSize(.small)
+                            }
                         }
                     }
                     HStack {
@@ -109,7 +113,7 @@ struct CloudBuildCard: View {
                 switch target {
                 case .ios: r.buildOn = onGitHub ? "github" : nil
                 case .android: r.androidBuildOn = onGitHub ? "github" : nil
-                case .windows: break
+                case .windows, .windowsMSIX: break
                 }
             }
             if onGitHub && repo == nil { Task { await check() } }
@@ -124,6 +128,7 @@ struct CloudBuildCard: View {
             case .ios: Text("Release Desk puts this team's App Store Connect key into \(where_)'s Actions secrets with the GitHub CLI. Anyone who can change its workflows can then use the key.")
             case .android: Text("Release Desk puts the upload keystore and its passwords from android/key.properties into \(where_)'s Actions secrets with the GitHub CLI. Anyone who can change its workflows can then sign with it.")
             case .windows: Text("Release Desk puts this Partner Center client (tenant ID, seller ID, client ID and secret) into \(where_)'s Actions secrets with the GitHub CLI. Anyone who can change its workflows can then publish to the Store.")
+            case .windowsMSIX: EmptyView()
             }
         }
     }
@@ -152,7 +157,7 @@ struct CloudBuildCard: View {
         do {
             ghUser = try await model.github.login()
             ghWorkflow = try await model.github.hasWorkflow(repo, file: target.workflowFile)
-            ghSecrets = try await model.github.secretsPresent(repo)
+            if !target.secretNames.isEmpty { ghSecrets = try await model.github.secretsPresent(repo) }
         } catch {
             ghError = error.localizedDescription
         }

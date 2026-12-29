@@ -184,7 +184,7 @@ struct MiniRun: View {
     private var statusLine: String {
         switch run.phase {
         case .running: "\(run.current?.title ?? "Starting") · \(clock(run.elapsed))"
-        case .succeeded: run.plan.rehearsal ? "Rehearsal passed" : "Shipped in \(clock(run.elapsed))"
+        case .succeeded: run.plan.unlinked != nil ? "Ready to upload in Partner Center" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped in \(clock(run.elapsed))"
         case .failed: run.failure ?? "Failed"
         case .cancelled: "Cancelled"
         case .ready: "Ready"

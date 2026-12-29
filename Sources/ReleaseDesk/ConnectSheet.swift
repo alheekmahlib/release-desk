@@ -127,7 +127,7 @@ struct ConnectSheet: View {
         case .apple: "One App Store Connect API key per team: Users and Access → Integrations → App Store Connect API."
         case .google: "Sign in with the Google account that has Play Console access. Release Desk sees the apps it sees."
         case .huawei: "Huawei AppGallery, with an API client from AppGallery Connect."
-        case .microsoft: "The Microsoft Store, with a Microsoft Entra app added to Partner Center."
+        case .microsoft: "The Microsoft Store, linked with a Microsoft Entra app, or not linked: you upload the package yourself."
         }
     }
 
