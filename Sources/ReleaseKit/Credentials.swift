@@ -128,6 +128,7 @@ public enum ReleaseError: LocalizedError, Sendable {
             let google = path.contains("googleapis.com") || path.contains("androidpublisher") || path == "oauth token"
             let store = path.contains("huawei.com") || path.contains("myhuaweicloud") ? "AppGallery"
                 : path.contains("microsoft") || path.contains("windows.net") ? "Microsoft Store"
+                : path.contains("github.com") ? "GitHub"
                 : google ? "Google Play" : "App Store Connect"
             let shown = URL(string: path).flatMap { $0.host != nil ? $0.path : nil } ?? path
             return "\(store) \(status) on \(shown): \(messages.joined(separator: "; "))"

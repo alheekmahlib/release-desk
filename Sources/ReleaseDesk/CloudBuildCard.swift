@@ -11,6 +11,8 @@ struct CloudBuildCard: View {
     let target: CloudTarget
     /// The MSIX build passes a Dart define file.
     var dartDefines = false
+    /// The build also makes the file for a GitHub release.
+    var directDownload = false
     @Binding var onGitHub: Bool
     @Binding var repo: GitHubRepo?
     @Binding var ready: Bool
@@ -25,15 +27,30 @@ struct CloudBuildCard: View {
     @State private var wroteWorkflow: URL?
     @State private var confirmSecrets = false
     @State private var flutterVersion: String?
-    /// MSIX builds: the workflow on GitHub, and the repositories it has to check out next to the project.
+    @State private var confirmReplace = false
+    /// Android and MSIX builds: the workflow on GitHub, and the repositories it has to check out next to the project.
     @State private var ghWorkflowText: String?
     @State private var siblings: [SiblingRepo]?
 
     private var workflowProblem: String? {
-        guard target == .windowsMSIX, ghWorkflow == true, let ghWorkflowText, let siblings else { return nil }
-        return CloudWorkflow.msixProblem(ghWorkflowText, siblings: siblings, dartDefines: dartDefines)
+        guard checksWorkflow, ghWorkflow == true, let ghWorkflowText, let siblings else { return nil }
+        return CloudWorkflow.problem(ghWorkflowText, siblings: siblings, dartDefines: dartDefines, directDownload: directDownload)
     }
-    private var workflowOK: Bool { ghWorkflow == true && workflowProblem == nil && (target != .windowsMSIX || siblings != nil) }
+    private var checksWorkflow: Bool { target == .windowsMSIX || target == .android }
+    /// The workflow file in the project, when it has what this build needs and
+    /// only has to be pushed. It may have the person's own changes.
+    private var pendingWorkflow: URL? {
+        guard checksWorkflow, let siblings, let file = workflowPath, let text = try? String(contentsOf: file, encoding: .utf8),
+              CloudWorkflow.problem(text, siblings: siblings, dartDefines: dartDefines, directDownload: directDownload) == nil else { return nil }
+        return file
+    }
+    private var workflowPath: URL? {
+        guard let repo else { return nil }
+        var root = link.url
+        if repo.projectDir != "." { for _ in repo.projectDir.split(separator: "/") { root.deleteLastPathComponent() } }
+        return root.appendingPathComponent(".github/workflows/\(target.workflowFile)")
+    }
+    private var workflowOK: Bool { ghWorkflow == true && workflowProblem == nil && (!checksWorkflow || siblings != nil) }
 
     private var secretsOK: Bool { target.secretNames.isEmpty || ghSecrets.map { s in target.secretNames.allSatisfy(s.contains) } ?? false }
     private var missingSecrets: [String] { ghSecrets.map { s in target.secretNames.filter { !s.contains($0) } } ?? [] }
@@ -82,11 +99,18 @@ struct CloudBuildCard: View {
                     }
                     checkRow(ok: ghUser != nil, title: ghUser.map { "Signed in to GitHub as \($0)" } ?? "Sign in to GitHub",
                              hint: ghUser == nil ? "Run gh auth login in Terminal, then check again." : nil, sensitiveTitle: ghUser != nil) { EmptyView() }
+                    let inProject = workflowOK ? nil : wroteWorkflow ?? pendingWorkflow
                     checkRow(ok: workflowOK, title: "Workflow on the default branch",
-                             hint: wroteWorkflow != nil && !workflowOK ? "Added to the project. Commit and push it, then check again." : workflowProblem) {
+                             hint: inProject != nil ? "It's in the project. Commit and push it, then check again." : workflowProblem) {
                         if !workflowOK {
-                            Button(wroteWorkflow != nil ? "Show file" : ghWorkflow == true ? "Update in project" : "Add to project") {
-                                if let f = wroteWorkflow { NSWorkspace.shared.activateFileViewerSelecting([f]) } else { writeWorkflow() }
+                            Button(inProject != nil ? "Show file" : ghWorkflow == true ? "Update in project" : "Add to project") {
+                                if let f = inProject {
+                                    NSWorkspace.shared.activateFileViewerSelecting([f])
+                                } else if let f = workflowPath, FileManager.default.fileExists(atPath: f.path) {
+                                    confirmReplace = true
+                                } else {
+                                    writeWorkflow()
+                                }
                             }
                             .buttonStyle(.glass).controlSize(.small)
                         }
@@ -134,6 +158,13 @@ struct CloudBuildCard: View {
             if onGitHub && repo == nil { Task { await check() } }
         }
         .onChange(of: [ghUser != nil, workflowOK, secretsOK]) { ready = ghUser != nil && workflowOK && secretsOK }
+        .onChange(of: directDownload) { wroteWorkflow = nil }
+        .alert("Replace \(target.workflowFile)?", isPresented: $confirmReplace) {
+            Button("Replace") { writeWorkflow() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The project already has this file. Release Desk writes it again, without any changes you made to it. Git still has the committed one.")
+        }
         .alert("Set the repository's secrets?", isPresented: $confirmSecrets) {
             Button("Set secrets") { Task { await setSecrets() } }
             Button("Cancel", role: .cancel) {}
@@ -171,7 +202,7 @@ struct CloudBuildCard: View {
         guard let repo else { return }
         do {
             ghUser = try await model.github.login()
-            if target == .windowsMSIX {
+            if checksWorkflow {
                 siblings = try await SiblingRepo.detect(link.url, repo: repo)
                 ghWorkflowText = try await model.github.file(repo, path: ".github/workflows/\(target.workflowFile)")
             }
@@ -187,12 +218,9 @@ struct CloudBuildCard: View {
     }
 
     private func writeWorkflow() {
-        guard let repo, target != .windowsMSIX || siblings != nil else { return }
-        var root = link.url
-        if repo.projectDir != "." { for _ in repo.projectDir.split(separator: "/") { root.deleteLastPathComponent() } }
-        let file = root.appendingPathComponent(".github/workflows/\(target.workflowFile)")
+        guard let repo, let file = workflowPath, !checksWorkflow || siblings != nil else { return }
         let yaml = target.yaml(projectDir: repo.projectDir, recipe: link.recipe,
-                               teamID: model.team(ofApp: app.id)?.teamID, flutterVersion: flutterVersion, siblings: siblings ?? [])
+                               teamID: model.team(ofApp: app.id)?.teamID, flutterVersion: flutterVersion, siblings: siblings ?? [], directDownload: true)
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try yaml.write(to: file, atomically: true, encoding: .utf8)

@@ -37,7 +37,18 @@ There is also a Flutter version for Windows and Linux in [`desktop/`](desktop). 
 
 **Dart define file.** The Ship screens (iOS, macOS and Android) take an optional JSON file in the project folder, kept per app. Builds on this Mac pass it to `flutter build` as `--dart-define-from-file`, so build-time settings that stay out of git (endpoints, feature flags) ship with the app. A release stops at Prepare when the file is set but missing. Builds on GitHub Actions don't get it, except the Microsoft Store build without linking: Release Desk sends the file to the repository's encrypted Actions secrets (`RELEASE_DESK_DART_DEFINES`) before each build.
 
-**Packages next to the project.** When `pubspec.yaml` takes a package from outside the repository (`path: ../package`), the workflow for the Microsoft Store build without linking checks that repository out too. It has to be public and on GitHub, and the runner builds its default branch.
+**Packages next to the project.** When `pubspec.yaml` takes a package from outside the repository (`path: ../package`), the workflows for Android and for the Microsoft Store build without linking check that repository out too. It has to be public and on GitHub, and the runner builds its default branch.
+
+**GitHub release.** Turn on **GitHub release** on a Ship screen to also add that build to a release in the project's repository. All builds of a version share one release: version 5.7.0 goes to `v5.7.0` (or to a release you already have for it, like `v5.7.0+139`), and each platform's file joins the others there. A new build replaces only its own platform's file. The first build makes the release public, with What's new as its text. What goes up is a file people can install:
+
+| Platform | File | How it is made |
+|---|---|---|
+| Android | `<project>-android.apk` | An APK built next to the app bundle and signed with your upload key |
+| Windows (Store without linking) | `<project>-windows-x64.zip` | The built app, zipped with the Visual C++ runtime |
+| macOS | `<project>-macos-universal.zip` | The same archive, signed with Developer ID and notarized by Apple |
+| iOS, built on this Mac | `<project>-ios.ipa` | The App Store IPA, kept there only: nobody can install it from GitHub |
+
+iOS builds on GitHub Actions and Windows builds through a linked Partner Center upload from the runner and can't be added. If adding the file fails after the store release went out, the run ends with a warning and not as failed.
 
 **Huawei AppGallery.** Connect a team with an AppGallery Connect API client. Release Desk lists the team's apps (or the package names you give it) with each one's version, review state, review notes and What's new. When the same package is on Google Play and AppGallery, the Android Ship screen sends **one build to either store or both**: for AppGallery it uploads the bundle, waits until AppGallery has processed it, writes What's new and submits it for review, to go live once approved or as a **phased release** to a percentage of users over the days you choose (phased needs a version released before). Bundles can be up to 150 MB, and AppGallery's App Signing has to be on for bundles. The API can't create an app or fill in its content rating; do those once in AppGallery Connect.
 

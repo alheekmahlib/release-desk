@@ -165,8 +165,8 @@ private let sample = UnlinkedStoreApp(storeID: " 9nblggh4r315 ", name: #"قرآ�
     #expect(y.contains("          repository: me/spotlight\n          path: \"tour\"\n"))
     #expect(y.contains("path: app/release-desk-msix/release-desk.msix"))
     let plain = CloudTarget.windowsMSIX.yaml(projectDir: ".", recipe: IOSRecipe(), teamID: nil, flutterVersion: nil)
-    #expect(CloudWorkflow.msixProblem(y, siblings: siblings, dartDefines: true) == nil)
-    #expect(CloudWorkflow.msixProblem(plain, siblings: siblings, dartDefines: false)?.contains("me/spotlight") == true)
-    #expect(CloudWorkflow.msixProblem("name: old", siblings: [], dartDefines: true) != nil)
-    #expect(CloudWorkflow.msixProblem("name: old", siblings: [], dartDefines: false) == nil)
+    #expect(CloudWorkflow.problem(y, siblings: siblings, dartDefines: true) == nil)
+    #expect(CloudWorkflow.problem(plain, siblings: siblings, dartDefines: false)?.contains("me/spotlight") == true)
+    #expect(CloudWorkflow.problem("name: old", siblings: [], dartDefines: true) != nil)
+    #expect(CloudWorkflow.problem("name: old", siblings: [], dartDefines: false) == nil)
 }

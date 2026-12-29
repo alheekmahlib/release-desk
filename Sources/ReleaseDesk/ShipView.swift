@@ -191,6 +191,8 @@ struct ShipComposer: View {
     @State private var onGitHub = false
     @State private var repo: GitHubRepo?
     @State private var cloudReady = false
+    @State private var toGitHubRelease = false
+    @State private var releaseRepo: GitHubRepo?
     /// iOS or macOS: which App Store Connect platform this release is for.
     @State private var platform: Platform = .ios
 
@@ -216,6 +218,8 @@ struct ShipComposer: View {
                                 CloudBuildCard(app: app, link: link, target: .ios, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
                             }
                             testersCard
+                            GitHubReleaseCard(link: link, project: project, version: version, file: releaseFile, rehearsal: rehearsal,
+                                              isOn: $toGitHubRelease, repo: $releaseRepo)
                             optionsCard
                         }
                         .frame(width: 400)
@@ -383,6 +387,10 @@ struct ShipComposer: View {
         .card()
     }
 
+    /// An iOS build on GitHub uploads from the runner and leaves no file here.
+    private var releaseFile: ReleaseFile? { .of(platform, cloud: platform == .ios && onGitHub ? .ios : nil) }
+    private var addsToRelease: Bool { toGitHubRelease && releaseFile != nil }
+
     private var recipe: IOSRecipe { model.workspace.link(for: app.id)?.recipe ?? link.recipe }
 
     private var notesCard: some View {
@@ -452,7 +460,8 @@ struct ShipComposer: View {
             .buttonStyle(.glassProminent)
             .tint(rehearsal ? Palette.violet : Palette.indigo)
             .controlSize(.extraLarge)
-            .disabled(!ready || buildTaken || version.isEmpty || model.activeRun(for: app.id) != nil || (onGitHub && !cloudReady))
+            .disabled(!ready || buildTaken || version.isEmpty || model.activeRun(for: app.id) != nil || (onGitHub && !cloudReady)
+                      || (addsToRelease && !rehearsal && releaseRepo == nil))
             .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal, 22)
@@ -468,6 +477,7 @@ struct ShipComposer: View {
         var parts = [onGitHub ? "GitHub build" : "Upload"]
         parts.append(names.isEmpty ? "no tester groups" : names.joined(separator: " + "))
         if submitForReview && groups.contains(where: { !$0.isInternal }) { parts.append("beta review") }
+        if addsToRelease { parts.append("GitHub release") }
         return parts.joined(separator: " → ")
     }
 
@@ -485,6 +495,7 @@ struct ShipComposer: View {
         if !notes.notes(in: recipe.locales).isEmpty { s += " Writes What to Test." }
         if !storeNotes.notes(in: recipe.appStoreLocales ?? recipe.locales).isEmpty { s += " Writes What's New on App Store version \(version)." }
         if submitForReview && groups.contains(where: { !$0.isInternal }) { s += " Submits it for beta app review." }
+        if addsToRelease { s += " Adds it to the public GitHub release for \(version)." }
         return s
     }
 
@@ -508,6 +519,7 @@ struct ShipComposer: View {
         notes = Drafts.load(for: app.id)
         storeNotes = Drafts.load(for: "store." + app.id)
         onGitHub = link.recipe.buildOn == "github"
+        toGitHubRelease = link.recipe.githubRelease == true
         ready = true
         if let latest, let c = try? model.client(forApp: app.id) {
             let locs = (try? await c.betaLocalizations(buildID: latest.id)) ?? []
@@ -522,6 +534,7 @@ struct ShipComposer: View {
         model.updateRecipe(appID: app.id) { r in
             r.groupIDs = ordered.map(\.id)
             r.submitForReview = submitForReview
+            r.githubRelease = toGitHubRelease ? true : nil
             r.writeBuildNumber = writeBuildNumber
             r.dartDefineFile = dartDefineFile.trimmedOrNil
         }
@@ -535,6 +548,7 @@ struct ShipComposer: View {
         plan.platform = platform
         plan.appStoreNotes = storeNotes.notes(in: recipe.appStoreLocales ?? recipe.locales)
         if onGitHub, platform == .ios, let repo { plan.cloud = CloudBuild(repo: repo, target: .ios) }
+        if addsToRelease { plan.githubRelease = releaseRepo }
         do {
             _ = try model.launch(plan)
             if !rehearsal { Drafts.clear(for: app.id); Drafts.clear(for: "store." + app.id) }

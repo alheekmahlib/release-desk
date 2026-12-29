@@ -4,16 +4,16 @@ import Observation
 public enum StepID: String, CaseIterable, Sendable, Codable {
     case prepare, archive, sign, export, upload, processing, notes, storeNotes, groups, review, live
     case bundle, checkSigning, playRelease, agcRelease
-    case cloudBuild, msSubmit
+    case cloudBuild, msSubmit, githubRelease
 
     public static func steps(for platform: Platform, cloud: Bool = false) -> [StepID] {
         switch platform {
         case .ios where cloud: [.prepare, .cloudBuild, .processing, .notes, .storeNotes, .groups, .review, .live]
-        case .ios: [.prepare, .archive, .sign, .export, .upload, .processing, .notes, .storeNotes, .groups, .review, .live]
-        case .macos: [.prepare, .archive, .export, .upload, .processing, .notes, .storeNotes, .groups, .review, .live]
-        case .android where cloud: [.prepare, .cloudBuild, .playRelease, .agcRelease]
-        case .android: [.prepare, .bundle, .checkSigning, .playRelease, .agcRelease]
-        case .windows: [.prepare, .cloudBuild, .msSubmit]
+        case .ios: [.prepare, .archive, .sign, .export, .upload, .githubRelease, .processing, .notes, .storeNotes, .groups, .review, .live]
+        case .macos: [.prepare, .archive, .export, .upload, .githubRelease, .processing, .notes, .storeNotes, .groups, .review, .live]
+        case .android where cloud: [.prepare, .cloudBuild, .playRelease, .agcRelease, .githubRelease]
+        case .android: [.prepare, .bundle, .checkSigning, .playRelease, .agcRelease, .githubRelease]
+        case .windows: [.prepare, .cloudBuild, .msSubmit, .githubRelease]
         }
     }
 
@@ -36,6 +36,7 @@ public enum StepID: String, CaseIterable, Sendable, Codable {
         case .agcRelease: "AppGallery"
         case .cloudBuild: "Build on GitHub"
         case .msSubmit: "Microsoft Store"
+        case .githubRelease: "GitHub release"
         }
     }
 
@@ -58,6 +59,7 @@ public enum StepID: String, CaseIterable, Sendable, Codable {
         case .agcRelease: "bag"
         case .cloudBuild: "cloud"
         case .msSubmit: "storefront"
+        case .githubRelease: "shippingbox.and.arrow.backward"
         }
     }
 }
@@ -159,6 +161,10 @@ public struct ReleasePlan: Sendable {
     /// Windows, when Partner Center isn't linked: the app's identity. The run
     /// ends with an MSIX to upload by hand.
     public var unlinked: UnlinkedStoreApp?
+    /// Also add the build to its version's GitHub release, in this repository.
+    public var githubRelease: GitHubRepo?
+    /// The file it adds there; nil when this kind of build has none to add.
+    public var releaseFile: ReleaseFile? { githubRelease == nil ? nil : ReleaseFile.of(platform, cloud: cloud?.target) }
     /// Resume: skip the steps before this one (iOS: only `.processing`).
     public var startAt: StepID?
     public var app: ASCApp
@@ -213,6 +219,9 @@ public final class ReleaseRun: Identifiable {
     public private(set) var playVersionCode: String?
     /// The GitHub Actions run of a cloud build.
     public private(set) var cloudRunURL: URL?
+    private var cloudRun: WorkflowRun?
+    /// The version's GitHub release, once this run has added its file.
+    public private(set) var githubReleaseURL: URL?
     public private(set) var current: StepID?
     public let logFile: URL
 
@@ -239,7 +248,8 @@ public final class ReleaseRun: Identifiable {
         self.microsoft = microsoft
         self.github = github
         steps = StepID.steps(for: plan.platform, cloud: plan.cloud != nil)
-            .filter { ($0 != .playRelease || plan.play != nil) && ($0 != .agcRelease || plan.appGallery != nil) && ($0 != .msSubmit || plan.unlinked == nil) }
+            .filter { ($0 != .playRelease || plan.play != nil) && ($0 != .agcRelease || plan.appGallery != nil) && ($0 != .msSubmit || plan.unlinked == nil)
+                && ($0 != .githubRelease || plan.releaseFile != nil) }
             .map { RunStep(id: $0) }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let safe = plan.app.name.replacingOccurrences(of: "/", with: "-")
@@ -324,21 +334,22 @@ public final class ReleaseRun: Identifiable {
         if plan.rehearsal { log("Rehearsal: stops after export, nothing is uploaded.", .warning) }
 
         let order: [(StepID, (inout Context) async throws -> StepState)] = plan.cloud?.target.isWindows == true ? [
-            (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.msSubmit, submitToMicrosoft),
+            (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.msSubmit, submitToMicrosoft), (.githubRelease, addToGitHubRelease),
         ] : plan.cloud?.target == .android ? [
             (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.playRelease, releaseToPlay), (.agcRelease, releaseToAppGallery),
+            (.githubRelease, addToGitHubRelease),
         ] : plan.cloud != nil ? [
             (.prepare, prepareCloud), (.cloudBuild, cloudBuild), (.processing, waitForProcessing), (.notes, writeNotes),
             (.storeNotes, writeStoreNotes), (.groups, addToGroups), (.review, submitReview), (.live, waitUntilLive),
         ] : plan.platform.isApple ? [
             (.prepare, prepare), (.archive, archive), (.sign, preSign), (.export, export),
-            (.upload, upload), (.processing, waitForProcessing), (.notes, writeNotes),
+            (.upload, upload), (.githubRelease, addToGitHubRelease), (.processing, waitForProcessing), (.notes, writeNotes),
             (.storeNotes, writeStoreNotes), (.groups, addToGroups), (.review, submitReview), (.live, waitUntilLive),
         ] : [
             (.prepare, prepareAndroid), (.bundle, buildBundle), (.checkSigning, checkSigning), (.playRelease, releaseToPlay),
-            (.agcRelease, releaseToAppGallery),
+            (.agcRelease, releaseToAppGallery), (.githubRelease, addToGitHubRelease),
         ]
-        let remote: Set<StepID> = [.upload, .processing, .notes, .storeNotes, .groups, .review, .live, .playRelease, .agcRelease, .msSubmit]
+        let remote: Set<StepID> = [.upload, .processing, .notes, .storeNotes, .groups, .review, .live, .playRelease, .agcRelease, .msSubmit, .githubRelease]
         var resuming = plan.startAt != nil
         for (id, body) in order where steps.contains(where: { $0.id == id }) {
             if Task.isCancelled { break }
@@ -467,6 +478,7 @@ public final class ReleaseRun: Identifiable {
         }
 
         let work = root.appendingPathComponent("build/\(plan.platform == .macos ? "macos" : "ios")/release-desk/\(plan.version)-\(plan.build)", isDirectory: true)
+        try await checkGitHubRelease()
         try? FileManager.default.removeItem(at: work)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         claim(work)
@@ -813,6 +825,7 @@ public final class ReleaseRun: Identifiable {
         } else {
             try await checkAndroidStores()
         }
+        try await checkGitHubRelease()
         detail(.prepare, "Checking the workflow")
         guard try await github.hasWorkflow(cloud.repo, file: cloud.target.workflowFile) else {
             throw ReleaseError.precondition("\(cloud.target.workflowFile) is not on \(cloud.repo.fullName)'s default branch yet. Add it from the Ship screen and push it.")
@@ -824,7 +837,7 @@ public final class ReleaseRun: Identifiable {
                 throw ReleaseError.precondition("The repository has no \(missing.joined(separator: ", ")) secret yet. Set them from the Ship screen.")
             }
         }
-        if cloud.target == .windowsMSIX { try await prepareMSIXWorkflow(cloud, github: github) }
+        if cloud.target == .windowsMSIX || cloud.target == .android { try await prepareWorkflow(cloud, github: github) }
         log(cloud.target.secretNames.isEmpty ? "The workflow is in place" : "Workflow and secrets are in place", .success)
         if !plan.rehearsal, plan.recipe.writeBuildNumber, let project = try? FlutterProject.inspect(root, recipe: plan.recipe),
            project.version != plan.version || project.buildNumber != plan.build {
@@ -847,8 +860,10 @@ public final class ReleaseRun: Identifiable {
             inputs["upload"] = plan.rehearsal ? "false" : "true"
         }
         if cloud.target == .windowsMSIX, try !plan.recipe.dartDefineArgs(in: root).isEmpty { inputs["dart_defines"] = "true" }
+        if wantsDirectDownload { inputs["direct_download"] = "true" }
         var run = try await github.dispatch(cloud.repo, file: cloud.target.workflowFile, ref: ref, inputs: inputs, marker: marker)
         cloudRunURL = URL(string: run.htmlURL)
+        cloudRun = run
         log("Run \(run.id): \(run.htmlURL)")
         var seen: [String: String] = [:]
         var jobID: Int?
@@ -915,6 +930,153 @@ public final class ReleaseRun: Identifiable {
         return .done
     }
 
+    // MARK: - GitHub release
+
+    /// The cloud build also has to make the file people can install.
+    private var wantsDirectDownload: Bool { plan.cloud != nil && plan.releaseFile != nil && !plan.rehearsal }
+
+    /// Before anything is built: this GitHub user can add a release to the repository.
+    private func checkGitHubRelease() async throws {
+        guard plan.releaseFile != nil, !plan.rehearsal, let repo = plan.githubRelease else { return }
+        guard let github else { throw ReleaseError.precondition("No GitHub account for the release") }
+        detail(.prepare, "Checking the GitHub release")
+        guard try await github.canPush(repo) else {
+            throw ReleaseError.precondition("\(try await github.login()) can't add releases to \(repo.fullName).")
+        }
+        let tag = try await github.release(repo, version: plan.version)?.tag
+        log("GitHub release: \(tag.map { "\($0) exists, this build joins it" } ?? "\(GitHubRelease.tag(for: plan.version)) will be made") on \(repo.fullName)")
+    }
+
+    /// Adds this build's file to the version's release. The build is already
+    /// out by now, so a problem here is a warning and not a failed run.
+    private func addToGitHubRelease(_ ctx: inout Context) async throws -> StepState {
+        guard let github, let repo = plan.githubRelease, let kind = plan.releaseFile else { return .skipped("Turned off") }
+        do {
+            let (file, arch) = try await installableFile(kind, ctx: ctx, github: github)
+            try checkCancelled()
+            let project = try FlutterProject.inspect(root, recipe: plan.recipe).name
+            let name = kind.name(project: project, arch: arch)
+            var commit = cloudRun?.commit
+            if commit == nil {
+                let head = try? await Shell.capture("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let head, await github.hasCommit(repo, head) { commit = head }
+            }
+            // An Apple build's What to Test is for testers, not for a public page.
+            let notes = GitHubRelease.body(from: plan.platform.isApple ? plan.appStoreNotes : plan.whatsNew)
+            let (release, created) = try await github.findOrCreateRelease(repo, version: plan.version, body: notes, commit: commit)
+            if created {
+                log("Made the release \(release.tag)")
+                if commit == nil { log("This commit isn't on GitHub, so \(release.tag) marks the default branch. Push first to have the tag on what you built.", .warning) }
+            }
+            detail(.githubRelease, "Uploading \(name)")
+            let address = try await github.upload(file, as: name, stem: kind.stem(project: project), to: release, repo: repo) { [weak self] part in
+                let percent = Int(part * 100)
+                Task { @MainActor in
+                    guard let self, self.current == .githubRelease else { return }
+                    self.detail(.githubRelease, percent < 100 ? "Uploading \(name) · \(percent)%" : "GitHub is saving \(name)")
+                }
+            }
+            detail(.githubRelease, "\(release.tag) · \(name)")
+            log("\(name) is in \(release.tag): \(address)", .success)
+            githubReleaseURL = URL(string: release.url)
+            return .done
+        } catch {
+            if Task.isCancelled { throw error }
+            return .warning("Not added to the GitHub release: \(error.localizedDescription)")
+        }
+    }
+
+    /// The file people can install without a store, and the processors a Mac app runs on.
+    private func installableFile(_ kind: ReleaseFile, ctx: Context, github: GitHubClient) async throws -> (URL, arch: String) {
+        switch kind {
+        case .ipa:
+            return (ipa!, "")
+        case .macApp:
+            return try await notarizedApp(ctx)
+        case .windowsZip:
+            detail(.githubRelease, "Downloading the zip")
+            return (try await cloudArtifact(CloudTarget.windowsZipArtifact, pathExtension: "zip", github: github), "")
+        case .apk where plan.cloud != nil:
+            detail(.githubRelease, "Downloading the APK")
+            return (try await cloudArtifact(CloudTarget.apkArtifact, pathExtension: "apk", github: github), "")
+        case .apk:
+            detail(.githubRelease, "flutter build apk")
+            let args = ["build", "apk", "--release", "--build-name", plan.version, "--build-number", "\(plan.build)"] + (try plan.recipe.dartDefineArgs(in: root))
+            log("$ flutter \(args.joined(separator: " "))")
+            let code = try await Shell.run("flutter", args, cwd: root, onLine: outputHandler(.githubRelease))
+            try checkCancelled()
+            guard code == 0 else { throw ReleaseError.command("flutter build apk", code: code, tail: "") }
+            let apk = root.appendingPathComponent("build/app/outputs/flutter-apk/app-release.apk")
+            guard FileManager.default.fileExists(atPath: apk.path) else { throw ReleaseError.precondition("No APK at \(apk.path)") }
+            return (apk, "")
+        }
+    }
+
+    private func cloudArtifact(_ name: String, pathExtension: String, github: GitHubClient) async throws -> URL {
+        guard let cloud = plan.cloud, let run = cloudRun else { throw ReleaseError.precondition("No GitHub run to download from") }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(BuildCleanup.cloudBundlePrefix)\(run.id)-\(pathExtension)", isDirectory: true)
+        claim(dir)
+        _ = try await github.downloadArtifact(cloud.repo, runID: run.id, name: name, into: dir)
+        // The artifact itself arrives as <name>.zip in the same folder.
+        guard let file = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
+            .first(where: { $0.pathExtension == pathExtension && $0.lastPathComponent != "\(name).zip" }) else {
+            throw ReleaseError.precondition("The artifact has no .\(pathExtension) file.")
+        }
+        return file
+    }
+
+    /// The Mac App Store build only opens from the store. This exports the same
+    /// archive with Developer ID and has Apple notarize it, so that a download opens.
+    private func notarizedApp(_ ctx: Context) async throws -> (URL, arch: String) {
+        guard let archive = ctx.archive, let work = ctx.workDir, let keyFile = ctx.keyFile else { throw ReleaseError.precondition("No archive to export") }
+        let key = client.key
+        let out = work.appendingPathComponent("developer-id", isDirectory: true)
+        var options: [String: Any] = ["method": "developer-id", "destination": "export", "signingStyle": "automatic"]
+        if let team = plan.teamID { options["teamID"] = team }
+        let plist = work.appendingPathComponent("DeveloperID.plist")
+        try PropertyListSerialization.data(fromPropertyList: options, format: .xml, options: 0).write(to: plist)
+        detail(.githubRelease, "Signing with Developer ID")
+        log("$ xcodebuild -exportArchive … (Developer ID)")
+        let code = try await Shell.run("/usr/bin/xcrun", ["xcodebuild", "-exportArchive", "-archivePath", archive.path, "-exportPath", out.path,
+                                                          "-exportOptionsPlist", plist.path, "-allowProvisioningUpdates",
+                                                          "-authenticationKeyPath", keyFile.path, "-authenticationKeyID", key.keyID,
+                                                          "-authenticationKeyIssuerID", key.issuerID], cwd: root, onLine: outputHandler(.githubRelease))
+        try checkCancelled()
+        guard code == 0 else { throw ReleaseError.precondition("xcodebuild could not sign the app with Developer ID. Its output is in the log.") }
+        guard let app = (try? FileManager.default.contentsOfDirectory(at: out, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "app" }) else {
+            throw ReleaseError.precondition("The Developer ID export has no .app")
+        }
+        let zip = work.appendingPathComponent("app.zip")
+        _ = try await Shell.capture("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+        detail(.githubRelease, "Apple is notarizing it")
+        log("$ xcrun notarytool submit … --wait")
+        let auth = ["--key", keyFile.path, "--key-id", key.keyID, "--issuer", key.issuerID]
+        let result = LineCollector()
+        let ncode = try await Shell.run("/usr/bin/xcrun", ["notarytool", "submit", zip.path, "--wait", "--output-format", "json"] + auth) { result.append($0) }
+        try checkCancelled()
+        let json = Self.notaryResult(result.text)
+        guard ncode == 0, json["status"].string == "Accepted" else {
+            if let id = json["id"].string {
+                _ = try? await Shell.run("/usr/bin/xcrun", ["notarytool", "log", id] + auth, onLine: outputHandler(.githubRelease))
+            }
+            throw ReleaseError.precondition("Apple didn't notarize the app: \(json["status"].string ?? result.tail(3))")
+        }
+        _ = try await Shell.capture("/usr/bin/xcrun", ["stapler", "staple", app.path])
+        log("Signed with Developer ID and notarized", .success)
+        try FileManager.default.removeItem(at: zip)
+        _ = try await Shell.capture("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+        let binaries = app.appendingPathComponent("Contents/MacOS")
+        let name = (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleExecutable"] as? String) ?? app.deletingPathExtension().lastPathComponent
+        let archs = (try? await Shell.capture("/usr/bin/lipo", ["-archs", binaries.appendingPathComponent(name).path]))?.split(whereSeparator: \.isWhitespace).map(String.init) ?? []
+        return (zip, archs.count == 1 ? (archs[0] == "x86_64" ? "x64" : archs[0]) : "universal")
+    }
+
+    /// notarytool's JSON answer, without any line it prints around it.
+    static func notaryResult(_ text: String) -> JSONValue {
+        guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b else { return .null }
+        return (try? JSONDecoder().decode(JSONValue.self, from: Data(text[a...b].utf8))) ?? .null
+    }
+
     // MARK: - Microsoft Store
 
     /// Before a Windows build: the project is set up for the Store, and Partner Center knows the app.
@@ -953,12 +1115,12 @@ public final class ReleaseRun: Identifiable {
         log("Microsoft Store: \(app.name) (\(app.storeID)), not linked. You upload the MSIX in Partner Center.")
     }
 
-    /// Before an MSIX build: the workflow on GitHub gets the packages next to
-    /// the project, and has this Mac's Dart define file. The file is usually
-    /// git-ignored, so it goes as an encrypted Actions secret, sent again for
-    /// every build so that it is never an old copy.
-    private func prepareMSIXWorkflow(_ cloud: CloudBuild, github: GitHubClient) async throws {
-        let defines = !(try plan.recipe.dartDefineArgs(in: root)).isEmpty
+    /// Before an Android or MSIX build: the workflow on GitHub gets the packages
+    /// next to the project, and an MSIX build has this Mac's Dart define file.
+    /// The file is usually git-ignored, so it goes as an encrypted Actions
+    /// secret, sent again for every build so that it is never an old copy.
+    private func prepareWorkflow(_ cloud: CloudBuild, github: GitHubClient) async throws {
+        let defines = cloud.target == .windowsMSIX ? !(try plan.recipe.dartDefineArgs(in: root)).isEmpty : false
         let siblings = try await SiblingRepo.detect(root, repo: cloud.repo)
         for s in siblings {
             guard try await github.isPublic(s.fullName) else {
@@ -967,7 +1129,7 @@ public final class ReleaseRun: Identifiable {
             log("The workflow also checks out \(s.fullName)")
         }
         let yaml = try await github.file(cloud.repo, path: ".github/workflows/\(cloud.target.workflowFile)") ?? ""
-        if let problem = CloudWorkflow.msixProblem(yaml, siblings: siblings, dartDefines: defines) {
+        if let problem = CloudWorkflow.problem(yaml, siblings: siblings, dartDefines: defines, directDownload: wantsDirectDownload) {
             throw ReleaseError.precondition("\(problem) Update it from the Ship screen and push it.")
         }
         guard defines, let file = plan.recipe.dartDefineFile?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
@@ -1053,6 +1215,7 @@ public final class ReleaseRun: Identifiable {
             if plan.rehearsal { warning = text } else { throw ReleaseError.precondition(text) }
         }
         try await checkAndroidStores()
+        try await checkGitHubRelease()
         if plan.rehearsal {
             log("Rehearsal leaves pubspec.yaml as it is.")
         } else if plan.recipe.writeBuildNumber, project.version != plan.version || project.buildNumber != plan.build {

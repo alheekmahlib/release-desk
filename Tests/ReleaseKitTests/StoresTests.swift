@@ -22,9 +22,9 @@ import Testing
 }
 
 @Test func androidRunsOnlyHaveTheStoresTheyGoTo() {
-    #expect(StepID.steps(for: .android) == [.prepare, .bundle, .checkSigning, .playRelease, .agcRelease])
-    #expect(StepID.steps(for: .android, cloud: true) == [.prepare, .cloudBuild, .playRelease, .agcRelease])
-    #expect(StepID.steps(for: .windows, cloud: true) == [.prepare, .cloudBuild, .msSubmit])
+    #expect(StepID.steps(for: .android) == [.prepare, .bundle, .checkSigning, .playRelease, .agcRelease, .githubRelease])
+    #expect(StepID.steps(for: .android, cloud: true) == [.prepare, .cloudBuild, .playRelease, .agcRelease, .githubRelease])
+    #expect(StepID.steps(for: .windows, cloud: true) == [.prepare, .cloudBuild, .msSubmit, .githubRelease])
 }
 
 @Test func windowsWorkflowBuildsAndUploadsWithTheStoreCLI() {

@@ -33,6 +33,8 @@ struct WindowsShipComposer: View {
     @State private var wrotePubspec = false
     @State private var setupError: String?
     @State private var dartDefineFile = ""
+    @State private var toGitHubRelease = false
+    @State private var releaseRepo: GitHubRepo?
 
     private var storeID: String { String(app.id.dropFirst("msstore:".count)) }
     private var state: AppState { model.apps[app.id] ?? AppState() }
@@ -46,7 +48,10 @@ struct WindowsShipComposer: View {
         let chosen = recipe.msLocales ?? (listingLanguages.isEmpty ? ["en-us"] : Array(listingLanguages.prefix(2)))
         return chosen
     }
-    private var ready: Bool { project != nil && msixConfig == true && cloudReady && model.activeRun(for: app.id) == nil && !version.isEmpty && versionProblem == nil }
+    private var ready: Bool { project != nil && msixConfig == true && cloudReady && model.activeRun(for: app.id) == nil && !version.isEmpty && versionProblem == nil && (!addsToRelease || releaseRepo != nil) }
+    /// The linked build uploads its MSIX from the runner and leaves no file here.
+    private var releaseFile: ReleaseFile? { .of(.windows, cloud: unlinked == nil ? .windows : .windowsMSIX) }
+    private var addsToRelease: Bool { toGitHubRelease && releaseFile != nil }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -59,7 +64,9 @@ struct WindowsShipComposer: View {
                         VStack(spacing: 20) {
                             releaseCard
                             storeSetupCard
-                            CloudBuildCard(app: app, link: link, target: unlinked == nil ? .windows : .windowsMSIX, dartDefines: dartDefineFile.trimmedOrNil != nil, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
+                            CloudBuildCard(app: app, link: link, target: unlinked == nil ? .windows : .windowsMSIX, dartDefines: dartDefineFile.trimmedOrNil != nil, directDownload: addsToRelease, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
+                            GitHubReleaseCard(link: link, project: project, version: version, file: releaseFile, rehearsal: rehearsal,
+                                              isOn: $toGitHubRelease, repo: $releaseRepo)
                             if unlinked == nil {
                                 rolloutCard
                                 rehearsalCard
@@ -84,7 +91,7 @@ struct WindowsShipComposer: View {
             Button(unlinked != nil ? "Build" : rehearsal ? "Rehearse" : "Send") { launch() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(unlinked != nil ? "A GitHub Windows runner builds the MSIX (\(version).0) from the default branch, and Release Desk downloads it. You upload it in Partner Center."
+            Text(unlinked != nil ? "A GitHub Windows runner builds the MSIX (\(version).0) from the default branch, and Release Desk downloads it. You upload it in Partner Center.\(addsToRelease ? " It also adds the zipped app to the public GitHub release for \(version)." : "")"
                  : rehearsal ? "A GitHub Windows runner builds the MSIX. Nothing is uploaded."
                  : "A GitHub Windows runner builds the MSIX (\(version).0) and uploads it to a new submission. Release Desk writes What's new and sends it for certification\(gradual ? ", rolling out to \(Int(rollout))% at first" : "").")
         }
@@ -215,7 +222,7 @@ struct WindowsShipComposer: View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) { Text(app.name).sensitive(); Text(version.isEmpty ? "" : "\(version).0") }.font(.headline.monospacedDigit())
-                Text(unlinked != nil ? "GitHub build → MSIX on this Mac → you upload it" : rehearsal ? "Rehearsal · build on GitHub" : "GitHub build → submission → certification\(gradual ? " · \(Int(rollout))%" : "")")
+                Text(unlinked != nil ? "GitHub build → MSIX on this Mac\(addsToRelease ? " → GitHub release" : "") → you upload it" : rehearsal ? "Rehearsal · build on GitHub" : "GitHub build → submission → certification\(gradual ? " · \(Int(rollout))%" : "")")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -261,6 +268,7 @@ struct WindowsShipComposer: View {
         // The same project's other stores may already have one. An empty string means it was cleared here.
         dartDefineFile = recipe.dartDefineFile
             ?? model.workspace.links.first { $0.path == link.path && $0.recipe.dartDefineFile?.trimmedOrNil != nil }?.recipe.dartDefineFile ?? ""
+        toGitHubRelease = link.recipe.githubRelease == true
         if let r = link.recipe.msRollout, r > 0 { gradual = true; rollout = Double(r) }
     }
 
@@ -271,6 +279,7 @@ struct WindowsShipComposer: View {
         if unlinked != nil { recipe.dartDefineFile = dartDefineFile.trimmedOrNil ?? "" }
         model.updateRecipe(appID: app.id) { r in
             r.msRollout = percent
+            r.githubRelease = toGitHubRelease ? true : nil
             r.dartDefineFile = recipe.dartDefineFile
         }
         var plan = ReleasePlan(app: app, projectRoot: project.root, version: version, build: build, recipe: recipe,
@@ -278,6 +287,7 @@ struct WindowsShipComposer: View {
         plan.platform = .windows
         plan.cloud = CloudBuild(repo: repo, target: unlinked == nil ? .windows : .windowsMSIX)
         if let unlinked { plan.unlinked = unlinked } else { plan.microsoft = MSTarget(appID: storeID, rollout: percent) }
+        if addsToRelease { plan.githubRelease = releaseRepo }
         do {
             _ = try model.launch(plan)
             if !rehearsal { Drafts.clear(for: app.id) }

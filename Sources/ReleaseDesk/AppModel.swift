@@ -612,9 +612,9 @@ final class AppModel {
             if plan.play != nil, playTeam == nil { throw ReleaseError.precondition("No Google Play account for \(pkg)") }
             if plan.appGallery != nil, agcTeam == nil { throw ReleaseError.precondition("No AppGallery account for \(pkg)") }
             run = ReleaseRun(plan: plan, play: try playTeam.map { try playClient(for: $0) }, appGallery: try agcTeam.map { try agcClient(for: $0) },
-                             github: plan.cloud != nil ? github : nil)
+                             github: plan.cloud != nil || plan.githubRelease != nil ? github : nil)
         } else {
-            run = ReleaseRun(plan: plan, apple: try client(forApp: plan.app.id), github: plan.cloud != nil ? github : nil)
+            run = ReleaseRun(plan: plan, apple: try client(forApp: plan.app.id), github: plan.cloud != nil || plan.githubRelease != nil ? github : nil)
         }
         run.onFinish = { [weak self] r in self?.finished(r) }
         runs.append(run)
@@ -678,6 +678,8 @@ final class AppModel {
         var plan = run.plan
         let uploaded = run.plan.platform.isApple && run.step(.upload).state == .done
         plan.startAt = uploaded ? .processing : nil
+        // It comes before Apple's processing, and needs the archive of the earlier run.
+        if uploaded { plan.githubRelease = nil }
         return try launch(plan)
     }
 

@@ -170,6 +170,8 @@ public struct IOSRecipe: Codable, Hashable, Sendable {
     /// passed to `flutter build` as `--dart-define-from-file`. Typically
     /// git-ignored, so it is used by builds on this Mac only.
     public var dartDefineFile: String?
+    /// Whether the last release also went to the version's GitHub release.
+    public var githubRelease: Bool?
 
     public init() {}
 }

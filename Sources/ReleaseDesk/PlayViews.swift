@@ -278,6 +278,8 @@ struct PlayShipComposer: View {
     @State private var onGitHub = false
     @State private var repo: GitHubRepo?
     @State private var cloudReady = false
+    @State private var toGitHubRelease = false
+    @State private var releaseRepo: GitHubRepo?
     // Stores: the same package on Google Play and on AppGallery.
     @State private var toPlay = true
     @State private var toAGC = false
@@ -335,10 +337,12 @@ struct PlayShipComposer: View {
                     HStack(alignment: .top, spacing: 20) {
                         VStack(spacing: 20) {
                             releaseCard
-                            CloudBuildCard(app: app, link: link, target: .android, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
+                            CloudBuildCard(app: app, link: link, target: .android, directDownload: toGitHubRelease, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
                             storesCard
                             if sendsPlay { trackCard }
                             if sendsAGC { agcCard }
+                            GitHubReleaseCard(link: link, project: project, version: version, file: .apk, rehearsal: rehearsal,
+                                              isOn: $toGitHubRelease, repo: $releaseRepo)
                             optionsCard
                         }
                         .frame(width: 420)
@@ -365,7 +369,8 @@ struct PlayShipComposer: View {
                 .tint(rehearsal ? Palette.violet : Color(red: 0.0, green: 0.62, blue: 0.45))
                 .controlSize(.extraLarge)
                 .disabled(!ready || version.isEmpty || model.activeRun(for: app.id) != nil || (!rehearsal && build <= highest)
-                          || (onGitHub && !cloudReady) || (!sendsPlay && !sendsAGC))
+                          || (onGitHub && !cloudReady) || (!sendsPlay && !sendsAGC)
+                          || (toGitHubRelease && !rehearsal && releaseRepo == nil))
                 .keyboardShortcut(.return, modifiers: .command)
             }
             .padding(.horizontal, 22).padding(.vertical, 14)
@@ -387,6 +392,7 @@ struct PlayShipComposer: View {
         var parts: [String] = []
         if sendsPlay { parts.append("Play \(tracks.first { $0.0 == track }?.1 ?? track) · \(statusText)") }
         if sendsAGC { parts.append("AppGallery review" + (agcPhased ? " · phased \(Int(agcPercent))%" : "")) }
+        if toGitHubRelease, !parts.isEmpty { parts.append("GitHub release") }
         return parts.isEmpty ? "Choose a store" : "Upload → " + parts.joined(separator: " + ")
     }
 
@@ -397,6 +403,7 @@ struct PlayShipComposer: View {
             s += agcPhased ? " Uploads it to AppGallery and submits it for review, then releases it to \(Int(agcPercent))% of users over \(agcDays) days."
                            : " Uploads it to AppGallery and submits it for review; it goes live once approved."
         }
+        if toGitHubRelease { s += " Then builds an APK and adds it to the public GitHub release for \(version)." }
         return s
     }
 
@@ -543,6 +550,7 @@ struct PlayShipComposer: View {
         status = link.recipe.playStatus ?? "completed"
         notes = Drafts.load(for: app.id)
         onGitHub = link.recipe.androidBuildOn == "github"
+        toGitHubRelease = link.recipe.githubRelease == true
         ready = true
     }
 
@@ -551,6 +559,7 @@ struct PlayShipComposer: View {
         model.updateRecipe(appID: app.id) { r in
             r.playTrack = track
             r.playStatus = status
+            r.githubRelease = toGitHubRelease ? true : nil
             r.writeBuildNumber = writeBuildNumber
             r.dartDefineFile = dartDefineFile.trimmedOrNil
             if app.store == .google { r.agcToo = sendsAGC }
@@ -567,6 +576,7 @@ struct PlayShipComposer: View {
             plan.appGallery = AGCTarget(appID: id, release: agcPhased ? .phased(percent: agcPercent, days: agcDays) : .afterReview)
         }
         if onGitHub, let repo { plan.cloud = CloudBuild(repo: repo, target: .android) }
+        if toGitHubRelease { plan.githubRelease = releaseRepo }
         do {
             _ = try model.launch(plan)
             if !rehearsal { Drafts.clear(for: app.id) }

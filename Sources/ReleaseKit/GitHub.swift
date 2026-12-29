@@ -33,6 +33,8 @@ public struct WorkflowRun: Sendable, Hashable {
     public let conclusion: String?
     public let htmlURL: String
     public let title: String
+    /// The commit it builds.
+    public let commit: String?
 }
 
 public struct WorkflowStep: Sendable, Hashable {
@@ -49,9 +51,15 @@ public actor GitHubClient {
     public static let workflowFile = CloudTarget.ios.workflowFile
     public static let secretNames = CloudTarget.ios.secretNames
     private var token: String?
-    private let session = URLSession(configuration: .ephemeral)
+    let session: URLSession
 
-    public init() {}
+    public init() { session = URLSession(configuration: .ephemeral) }
+
+    /// For tests: a session that answers by itself, and a token to go with it.
+    init(session: URLSession, token: String) {
+        self.session = session
+        self.token = token
+    }
 
     public static let keychainAccount = "github-token"
 
@@ -89,7 +97,7 @@ public actor GitHubClient {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = data.isEmpty ? JSONValue.null : ((try? JSONDecoder().decode(JSONValue.self, from: data)) ?? .string(String(decoding: data, as: UTF8.self)))
         guard (200..<300).contains(status) else {
-            throw ReleaseError.api(status: status, path: "github.com\(path)", messages: [json["message"].string ?? "GitHub said no"])
+            throw ReleaseError.api(status: status, path: "github.com\(path)", messages: [json["message"].string ?? "GitHub said no"] + json["errors"].array.compactMap { $0["message"].string ?? $0["code"].string })
         }
         return json
     }
@@ -205,7 +213,7 @@ public actor GitHubClient {
 
     static func run(_ j: JSONValue) -> WorkflowRun {
         WorkflowRun(id: j["id"].int ?? 0, status: j["status"].string ?? "?", conclusion: j["conclusion"].string,
-                    htmlURL: j["html_url"].string ?? "", title: j["display_title"].string ?? "")
+                    htmlURL: j["html_url"].string ?? "", title: j["display_title"].string ?? "", commit: j["head_sha"].string)
     }
 }
 
@@ -248,13 +256,17 @@ public enum CloudTarget: String, Sendable, Codable {
     public static let androidArtifact = "release-desk-aab"
     /// The artifact with the MSIX to upload by hand.
     public static let msixArtifact = "release-desk-msix"
+    /// The artifacts with the file people can install from a GitHub release.
+    public static let apkArtifact = "release-desk-apk"
+    public static let windowsZipArtifact = "release-desk-zip"
     /// The Actions secret that carries the Dart define file to the MSIX workflow.
     public static let dartDefinesSecret = "RELEASE_DESK_DART_DEFINES"
 
-    public func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?, siblings: [SiblingRepo] = []) -> String {
+    public func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?, siblings: [SiblingRepo] = [],
+                     directDownload: Bool = false) -> String {
         switch self {
         case .ios: CloudWorkflow.yaml(projectDir: projectDir, recipe: recipe, teamID: teamID, flutterVersion: flutterVersion)
-        case .android: CloudWorkflow.androidYAML(projectDir: projectDir, flutterVersion: flutterVersion)
+        case .android: CloudWorkflow.androidYAML(projectDir: projectDir, flutterVersion: flutterVersion, siblings: siblings, directDownload: directDownload)
         case .windows: CloudWorkflow.windowsYAML(projectDir: projectDir, flutterVersion: flutterVersion)
         case .windowsMSIX: CloudWorkflow.windowsMSIXYAML(projectDir: projectDir, flutterVersion: flutterVersion, siblings: siblings)
         }
@@ -268,8 +280,33 @@ public enum CloudWorkflow {
     /// Builds a signed app bundle on a GitHub Linux runner and leaves it as an
     /// artifact; Release Desk downloads it and releases it on Play itself, so
     /// no Google credential goes to GitHub.
-    public static func androidYAML(projectDir: String, flutterVersion: String?) -> String {
+    public static func androidYAML(projectDir: String, flutterVersion: String?, siblings: [SiblingRepo] = [], directDownload: Bool = false) -> String {
         let flutter = flutterVersion.map { "          flutter-version: \($0)" } ?? "          channel: stable"
+        let (checkout, projectDir) = checkout(projectDir: projectDir, siblings: siblings)
+        let outputs = (projectDir == "." ? "" : projectDir + "/") + "build/app/outputs"
+        let apkInput = !directDownload ? "" : """
+              direct_download:
+                description: Also build an APK for a GitHub release (true or false)
+                required: false
+                default: "false"
+
+        """
+        let apkSteps = !directDownload ? "" : """
+              - name: Build APK
+                if: inputs.direct_download == 'true'
+                run: flutter build apk --release --build-name "${{ inputs.version }}" --build-number "${{ inputs.build }}"
+
+              - name: Keep the APK
+                if: inputs.direct_download == 'true'
+                uses: actions/upload-artifact@v4
+                with:
+                  name: \(CloudTarget.apkArtifact)
+                  path: \(outputs)/flutter-apk/app-release.apk
+                  if-no-files-found: error
+                  retention-days: 3
+
+
+        """
         return """
         # Written by Release Desk. Builds the Android app bundle on a GitHub runner,
         # signed with your upload key, and keeps it as the release-desk-aab artifact.
@@ -288,7 +325,7 @@ public enum CloudWorkflow {
               build:
                 description: Version code
                 required: true
-              release_desk_id:
+        \(apkInput)      release_desk_id:
                 description: Set by Release Desk to find this run
                 required: false
                 default: ""
@@ -301,9 +338,7 @@ public enum CloudWorkflow {
               run:
                 working-directory: \(projectDir)
             steps:
-              - name: Check out
-                uses: actions/checkout@v4
-
+        \(checkout)
               - name: Set up Java
                 uses: actions/setup-java@v4
                 with:
@@ -341,10 +376,10 @@ public enum CloudWorkflow {
                 uses: actions/upload-artifact@v4
                 with:
                   name: release-desk-aab
-                  path: \(projectDir == "." ? "" : projectDir + "/")build/app/outputs/bundle/release/app-release.aab
+                  path: \(outputs)/bundle/release/app-release.aab
                   retention-days: 3
 
-              - name: Remove the key
+        \(apkSteps)      - name: Remove the key
                 if: always()
                 run: rm -f "$RUNNER_TEMP/upload.jks" android/key.properties
 
@@ -431,31 +466,35 @@ public enum CloudWorkflow {
         """
     }
 
+    /// The checkout steps, and the project's folder after them. `siblings` go
+    /// next to the project, where its `path:` packages expect them.
+    private static func checkout(projectDir: String, siblings: [SiblingRepo]) -> (steps: String, projectDir: String) {
+        var steps = "      - name: Check out\n        uses: actions/checkout@v4\n"
+        guard !siblings.isEmpty else { return (steps, projectDir) }
+        // The runner's workspace stands in for the folder that holds all the repositories.
+        let own = siblings.contains { $0.folder.split(separator: "/").first == "app" } ? "release-desk-app" : "app"
+        steps += "        with:\n          path: \(own)\n"
+        for s in siblings {
+            steps += """
+
+                  - name: Check out \(s.fullName)
+                    uses: actions/checkout@v4
+                    with:
+                      repository: \(s.fullName)
+                      path: "\(s.folder)"
+
+            """
+        }
+        return (steps, projectDir == "." ? own : "\(own)/\(projectDir)")
+    }
+
     /// Builds the Flutter Windows app as a Store MSIX and leaves it as an
     /// artifact. It needs no Partner Center credential: the person uploads it,
     /// and the Store signs it.
     /// `siblings` are checked out next to the project, where its `path:` packages expect them.
     public static func windowsMSIXYAML(projectDir: String, flutterVersion: String?, siblings: [SiblingRepo] = []) -> String {
         let flutter = flutterVersion.map { "          flutter-version: \($0)" } ?? "          channel: stable"
-        var checkout = "      - name: Check out\n        uses: actions/checkout@v4\n"
-        var projectDir = projectDir
-        if !siblings.isEmpty {
-            // The runner's workspace stands in for the folder that holds all the repositories.
-            let own = siblings.contains { $0.folder.split(separator: "/").first == "app" } ? "release-desk-app" : "app"
-            projectDir = projectDir == "." ? own : "\(own)/\(projectDir)"
-            checkout += "        with:\n          path: \(own)\n"
-            for s in siblings {
-                checkout += """
-
-                      - name: Check out \(s.fullName)
-                        uses: actions/checkout@v4
-                        with:
-                          repository: \(s.fullName)
-                          path: "\(s.folder)"
-
-                """
-            }
-        }
+        let (checkout, projectDir) = checkout(projectDir: projectDir, siblings: siblings)
         return """
         # Written by Release Desk. Builds the Windows app as a Microsoft Store MSIX on a
         # GitHub runner and keeps it as the release-desk-msix artifact. Release Desk
@@ -477,6 +516,10 @@ public enum CloudWorkflow {
                 required: true
               dart_defines:
                 description: Pass the Dart define file in \(CloudTarget.dartDefinesSecret) to flutter build (true or false)
+                required: false
+                default: "false"
+              direct_download:
+                description: Also zip the app for a GitHub release (true or false)
                 required: false
                 default: "false"
               release_desk_id:
@@ -532,16 +575,35 @@ public enum CloudWorkflow {
                   if-no-files-found: error
                   retention-days: 3
 
+              - name: Zip the app
+                if: inputs.direct_download == 'true'
+                run: |
+                  # Windows PCs without the Visual C++ runtime need its DLLs next to the app.
+                  $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
+                  $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory | Select-Object -Last 1
+                  if ($crt) { Copy-Item "$($crt.FullName)/*.dll" build/windows/x64/runner/Release } else { Write-Output "::warning::No Visual C++ runtime found to put in the zip" }
+                  Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath release-desk-msix/release-desk.zip
+
+              - name: Keep the zip
+                if: inputs.direct_download == 'true'
+                uses: actions/upload-artifact@v4
+                with:
+                  name: \(CloudTarget.windowsZipArtifact)
+                  path: \(projectDir == "." ? "" : projectDir + "/")release-desk-msix/release-desk.zip
+                  if-no-files-found: error
+                  retention-days: 3
+
         """
     }
 
-    /// What the MSIX workflow on GitHub lacks for this build, or nil. It may be
-    /// one an earlier Release Desk wrote, or older than a new `path:` package.
-    public static func msixProblem(_ yaml: String, siblings: [SiblingRepo], dartDefines: Bool) -> String? {
+    /// What the Android or MSIX workflow on GitHub lacks for this build, or nil. It may
+    /// be one an earlier Release Desk wrote, or older than a new `path:` package.
+    public static func problem(_ yaml: String, siblings: [SiblingRepo], dartDefines: Bool = false, directDownload: Bool = false) -> String? {
         if let s = siblings.first(where: { !yaml.contains("repository: \($0.fullName)") }) {
             return "The workflow on GitHub doesn't check out \(s.fullName), which the project takes a package from."
         }
         if dartDefines && !yaml.contains("dart_defines:") { return "The workflow on GitHub doesn't pass the Dart define file." }
+        if directDownload && !yaml.contains("direct_download:") { return "The workflow on GitHub doesn't build the file for a GitHub release." }
         return nil
     }
 

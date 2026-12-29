@@ -84,7 +84,11 @@ struct LaunchConsole: View {
     @ViewBuilder
     private var actions: some View {
         if let url = run.cloudRunURL {
-            Link(destination: url) { Label("On GitHub", systemImage: "arrow.up.right.square") }
+            Link(destination: url) { Label("Build on GitHub", systemImage: "arrow.up.right.square") }
+                .buttonStyle(.glass).controlSize(.large)
+        }
+        if let url = run.githubReleaseURL {
+            Link(destination: url) { Label("GitHub release", systemImage: "arrow.up.right.square") }
                 .buttonStyle(.glass).controlSize(.large)
         }
         if run.phase == .running {
