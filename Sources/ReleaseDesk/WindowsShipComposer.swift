@@ -32,6 +32,7 @@ struct WindowsShipComposer: View {
     @State private var problems: [String] = []
     @State private var wrotePubspec = false
     @State private var setupError: String?
+    @State private var dartDefineFile = ""
 
     private var storeID: String { String(app.id.dropFirst("msstore:".count)) }
     private var state: AppState { model.apps[app.id] ?? AppState() }
@@ -58,7 +59,7 @@ struct WindowsShipComposer: View {
                         VStack(spacing: 20) {
                             releaseCard
                             storeSetupCard
-                            CloudBuildCard(app: app, link: link, target: unlinked == nil ? .windows : .windowsMSIX, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
+                            CloudBuildCard(app: app, link: link, target: unlinked == nil ? .windows : .windowsMSIX, dartDefines: dartDefineFile.trimmedOrNil != nil, onGitHub: $onGitHub, repo: $repo, ready: $cloudReady)
                             if unlinked == nil {
                                 rolloutCard
                                 rehearsalCard
@@ -119,6 +120,7 @@ struct WindowsShipComposer: View {
             Text("The package version is \(version.isEmpty ? "x.y.z" : version).0. Each Store release needs a higher one than the last.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let versionProblem { Label(versionProblem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
+            if unlinked != nil { DartDefineField(path: $dartDefineFile, root: project?.root, cloud: true, sentToGitHub: true) }
         }
         .card()
     }
@@ -256,13 +258,21 @@ struct WindowsShipComposer: View {
         version = project.version
         build = project.buildNumber
         notes = Drafts.load(for: app.id)
+        // The same project's other stores may already have one. An empty string means it was cleared here.
+        dartDefineFile = recipe.dartDefineFile
+            ?? model.workspace.links.first { $0.path == link.path && $0.recipe.dartDefineFile?.trimmedOrNil != nil }?.recipe.dartDefineFile ?? ""
         if let r = link.recipe.msRollout, r > 0 { gradual = true; rollout = Double(r) }
     }
 
     private func launch() {
         guard let project, let repo else { return }
         let percent = gradual ? Int(rollout) : 0
-        model.updateRecipe(appID: app.id) { $0.msRollout = percent }
+        var recipe = recipe
+        if unlinked != nil { recipe.dartDefineFile = dartDefineFile.trimmedOrNil ?? "" }
+        model.updateRecipe(appID: app.id) { r in
+            r.msRollout = percent
+            r.dartDefineFile = recipe.dartDefineFile
+        }
         var plan = ReleasePlan(app: app, projectRoot: project.root, version: version, build: build, recipe: recipe,
                                teamID: nil, groups: [], whatsNew: notes.notes(in: locales), submitForReview: false, rehearsal: rehearsal)
         plan.platform = .windows

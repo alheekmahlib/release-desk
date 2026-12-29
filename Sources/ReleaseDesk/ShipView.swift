@@ -550,6 +550,8 @@ struct DartDefineField: View {
     @Binding var path: String
     let root: URL?
     let cloud: Bool
+    /// The cloud build gets the file too, as an Actions secret.
+    var sentToGitHub = false
 
     private var trimmed: String { path.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var missing: Bool {
@@ -574,13 +576,15 @@ struct DartDefineField: View {
                     Text("Optional: a JSON file in the project folder, passed to flutter build as --dart-define-from-file.")
                 } else if missing {
                     Text("\(trimmed) is not in the project folder; the release stops at Prepare.").foregroundStyle(.orange)
+                } else if sentToGitHub {
+                    Text("Each build sends this file to the repository's encrypted Actions secrets, and flutter build gets it.")
                 } else if cloud {
                     Text("Used by builds on this Mac only; GitHub builds do not get this file.").foregroundStyle(.orange)
                 } else {
                     Text("flutter build gets --dart-define-from-file=\(trimmed).")
                 }
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

@@ -86,10 +86,12 @@ private let sample = UnlinkedStoreApp(storeID: " 9nblggh4r315 ", name: #"قرآ�
     for bad in ["0.9.0", "1.4", "1.4.0.1", "1.4.x", "1.4.70000", "1..0", ""] { #expect(MSIXConfig.versionProblem(bad) != nil) }
 }
 
-@Test func windowsMSIXWorkflowNeedsNoSecrets() {
+@Test func windowsMSIXWorkflowNeedsNoStoreSecrets() {
     let y = CloudTarget.windowsMSIX.yaml(projectDir: "mobile", recipe: IOSRecipe(), teamID: nil, flutterVersion: "3.50.0")
     #expect(CloudTarget.windowsMSIX.workflowFile != CloudTarget.windows.workflowFile)
-    #expect(CloudTarget.windowsMSIX.secretNames.isEmpty && !y.contains("{{ secrets."))
+    #expect(CloudTarget.windowsMSIX.secretNames.isEmpty)
+    #expect(y.components(separatedBy: "{{ secrets.").count == 2 && y.contains("{{ secrets.\(CloudTarget.dartDefinesSecret) }}"))
+    #expect(y.contains("if: inputs.dart_defines == 'true'") && y.contains("--dart-define-from-file="))
     #expect(y.contains("runs-on: windows-latest"))
     #expect(y.contains("dart run msix:create --store --build-windows false --version \"${{ inputs.version }}.0\""))
     #expect(y.contains("name: \(CloudTarget.msixArtifact)"))
@@ -106,4 +108,65 @@ private let sample = UnlinkedStoreApp(storeID: " 9nblggh4r315 ", name: #"قرآ�
     plan.cloud = CloudBuild(repo: GitHubRepo(owner: "o", name: "r", projectDir: "."), target: .windowsMSIX)
     plan.unlinked = sample
     #expect(ReleaseRun(plan: plan).steps.map(\.id) == [.prepare, .cloudBuild])
+}
+
+@Test func outsidePathsSkipCommentsAndOtherKeys() {
+    let text = """
+    dependencies:
+      a:
+        path: ../a
+      b:
+        # path: ../b
+        path: packages/b
+      c:
+        path: "../c" # local
+    msix_config:
+      logo_path: ../logo.png
+    packages:
+      a:
+        description:
+          path: "../a"
+    """
+    #expect(SiblingRepo.outsidePaths(in: text) == ["../a", "../c"])
+    #expect(SiblingRepo.outsidePaths(in: "    path: ../w\r\n    path: ../x\r\n") == ["../w", "../x"])
+}
+
+@Test func siblingReposAreFoundNextToTheProject() async throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("rd-siblings-\(UUID().uuidString)").resolvingSymlinksInPath()
+    defer { try? FileManager.default.removeItem(at: base) }
+    func repo(_ folder: String, _ remote: String?) async throws {
+        let url = base.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        _ = try await Shell.capture("/usr/bin/git", ["-C", url.path, "init", "-q"])
+        if let remote { _ = try await Shell.capture("/usr/bin/git", ["-C", url.path, "remote", "add", "origin", remote]) }
+    }
+    try await repo("app", "https://github.com/me/app.git")
+    try await repo("tour", "git@github.com:me/spotlight.git")
+    try await repo("local", nil)
+    let root = base.appendingPathComponent("app/mobile")
+    for d in ["app/mobile", "app/shared", "tour/pkg"] {
+        try FileManager.default.createDirectory(at: base.appendingPathComponent(d), withIntermediateDirectories: true)
+    }
+    let gh = try #require(await GitHubRepo.detect(root))
+    #expect(gh.projectDir == "mobile")
+    // ../shared is in the project's own repository.
+    try "x:\n  path: ../shared\ny:\n  path: ../../tour/pkg\n".write(to: root.appendingPathComponent("pubspec.yaml"), atomically: true, encoding: .utf8)
+    #expect(try await SiblingRepo.detect(root, repo: gh) == [SiblingRepo(fullName: "me/spotlight", folder: "tour")])
+    for missing in ["../../local", "../../nowhere"] {
+        try "x:\n  path: \(missing)\n".write(to: root.appendingPathComponent("pubspec.yaml"), atomically: true, encoding: .utf8)
+        await #expect(throws: ReleaseError.self) { try await SiblingRepo.detect(root, repo: gh) }
+    }
+}
+
+@Test func windowsMSIXWorkflowChecksOutSiblings() {
+    let siblings = [SiblingRepo(fullName: "me/spotlight", folder: "tour")]
+    let y = CloudTarget.windowsMSIX.yaml(projectDir: ".", recipe: IOSRecipe(), teamID: nil, flutterVersion: nil, siblings: siblings)
+    #expect(y.contains("          path: app\n") && y.contains("working-directory: app\n"))
+    #expect(y.contains("          repository: me/spotlight\n          path: \"tour\"\n"))
+    #expect(y.contains("path: app/release-desk-msix/release-desk.msix"))
+    let plain = CloudTarget.windowsMSIX.yaml(projectDir: ".", recipe: IOSRecipe(), teamID: nil, flutterVersion: nil)
+    #expect(CloudWorkflow.msixProblem(y, siblings: siblings, dartDefines: true) == nil)
+    #expect(CloudWorkflow.msixProblem(plain, siblings: siblings, dartDefines: false)?.contains("me/spotlight") == true)
+    #expect(CloudWorkflow.msixProblem("name: old", siblings: [], dartDefines: true) != nil)
+    #expect(CloudWorkflow.msixProblem("name: old", siblings: [], dartDefines: false) == nil)
 }

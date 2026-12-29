@@ -109,6 +109,11 @@ public actor GitHubClient {
         }
     }
 
+    /// Whether anyone can read the repository, and so another repository's workflow too.
+    func isPublic(_ fullName: String) async throws -> Bool {
+        try await send("GET", "/repos/\(fullName)")["private"].bool == false
+    }
+
     /// Whether the workflow is on the default branch (needed to run it).
     public func hasWorkflow(_ repo: GitHubRepo, file: String = GitHubClient.workflowFile) async throws -> Bool {
         do {
@@ -243,13 +248,15 @@ public enum CloudTarget: String, Sendable, Codable {
     public static let androidArtifact = "release-desk-aab"
     /// The artifact with the MSIX to upload by hand.
     public static let msixArtifact = "release-desk-msix"
+    /// The Actions secret that carries the Dart define file to the MSIX workflow.
+    public static let dartDefinesSecret = "RELEASE_DESK_DART_DEFINES"
 
-    public func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?) -> String {
+    public func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?, siblings: [SiblingRepo] = []) -> String {
         switch self {
         case .ios: CloudWorkflow.yaml(projectDir: projectDir, recipe: recipe, teamID: teamID, flutterVersion: flutterVersion)
         case .android: CloudWorkflow.androidYAML(projectDir: projectDir, flutterVersion: flutterVersion)
         case .windows: CloudWorkflow.windowsYAML(projectDir: projectDir, flutterVersion: flutterVersion)
-        case .windowsMSIX: CloudWorkflow.windowsMSIXYAML(projectDir: projectDir, flutterVersion: flutterVersion)
+        case .windowsMSIX: CloudWorkflow.windowsMSIXYAML(projectDir: projectDir, flutterVersion: flutterVersion, siblings: siblings)
         }
     }
 }
@@ -427,13 +434,35 @@ public enum CloudWorkflow {
     /// Builds the Flutter Windows app as a Store MSIX and leaves it as an
     /// artifact. It needs no Partner Center credential: the person uploads it,
     /// and the Store signs it.
-    public static func windowsMSIXYAML(projectDir: String, flutterVersion: String?) -> String {
+    /// `siblings` are checked out next to the project, where its `path:` packages expect them.
+    public static func windowsMSIXYAML(projectDir: String, flutterVersion: String?, siblings: [SiblingRepo] = []) -> String {
         let flutter = flutterVersion.map { "          flutter-version: \($0)" } ?? "          channel: stable"
+        var checkout = "      - name: Check out\n        uses: actions/checkout@v4\n"
+        var projectDir = projectDir
+        if !siblings.isEmpty {
+            // The runner's workspace stands in for the folder that holds all the repositories.
+            let own = siblings.contains { $0.folder.split(separator: "/").first == "app" } ? "release-desk-app" : "app"
+            projectDir = projectDir == "." ? own : "\(own)/\(projectDir)"
+            checkout += "        with:\n          path: \(own)\n"
+            for s in siblings {
+                checkout += """
+
+                      - name: Check out \(s.fullName)
+                        uses: actions/checkout@v4
+                        with:
+                          repository: \(s.fullName)
+                          path: "\(s.folder)"
+
+                """
+            }
+        }
         return """
         # Written by Release Desk. Builds the Windows app as a Microsoft Store MSIX on a
         # GitHub runner and keeps it as the release-desk-msix artifact. Release Desk
         # downloads it, and you upload it in Partner Center. The Store signs it.
-        # Needs the msix package and msix_config in pubspec.yaml. It uses no secrets.
+        # Needs the msix package and msix_config in pubspec.yaml. It uses no store
+        # credential. When the app has a Dart define file, Release Desk puts it in the
+        # repository secret \(CloudTarget.dartDefinesSecret) before each build.
         name: Release Desk Windows MSIX
         run-name: Release Desk Windows MSIX ${{ inputs.version }} (${{ inputs.build }}) ${{ inputs.release_desk_id }}
 
@@ -446,6 +475,10 @@ public enum CloudWorkflow {
               build:
                 description: Build number
                 required: true
+              dart_defines:
+                description: Pass the Dart define file in \(CloudTarget.dartDefinesSecret) to flutter build (true or false)
+                required: false
+                default: "false"
               release_desk_id:
                 description: Set by Release Desk to find this run
                 required: false
@@ -462,9 +495,7 @@ public enum CloudWorkflow {
               run:
                 working-directory: \(projectDir)
             steps:
-              - name: Check out
-                uses: actions/checkout@v4
-
+        \(checkout)
               - name: Set up Flutter
                 uses: subosito/flutter-action@v2
                 with:
@@ -474,8 +505,19 @@ public enum CloudWorkflow {
               - name: Get packages
                 run: flutter pub get
 
+              - name: Write the Dart define file
+                if: inputs.dart_defines == 'true'
+                env:
+                  DART_DEFINES: ${{ secrets.\(CloudTarget.dartDefinesSecret) }}
+                run: |
+                  if (-not $env:DART_DEFINES) { Write-Output "::error::Missing GitHub secret: \(CloudTarget.dartDefinesSecret)"; exit 1 }
+                  [IO.File]::WriteAllText("$env:RUNNER_TEMP/dart-defines.json", $env:DART_DEFINES)
+
               - name: Build the Windows app
-                run: flutter build windows --release --build-name "${{ inputs.version }}" --build-number "${{ inputs.build }}"
+                run: |
+                  $defines = @()
+                  if ("${{ inputs.dart_defines }}" -eq "true") { $defines += "--dart-define-from-file=$env:RUNNER_TEMP/dart-defines.json" }
+                  flutter build windows --release --build-name "${{ inputs.version }}" --build-number "${{ inputs.build }}" @defines
 
               - name: Package the MSIX
                 run: |
@@ -491,6 +533,16 @@ public enum CloudWorkflow {
                   retention-days: 3
 
         """
+    }
+
+    /// What the MSIX workflow on GitHub lacks for this build, or nil. It may be
+    /// one an earlier Release Desk wrote, or older than a new `path:` package.
+    public static func msixProblem(_ yaml: String, siblings: [SiblingRepo], dartDefines: Bool) -> String? {
+        if let s = siblings.first(where: { !yaml.contains("repository: \($0.fullName)") }) {
+            return "The workflow on GitHub doesn't check out \(s.fullName), which the project takes a package from."
+        }
+        if dartDefines && !yaml.contains("dart_defines:") { return "The workflow on GitHub doesn't pass the Dart define file." }
+        return nil
     }
 
     public static func yaml(projectDir: String, recipe: IOSRecipe, teamID: String?, flutterVersion: String?) -> String {

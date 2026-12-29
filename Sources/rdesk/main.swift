@@ -26,12 +26,18 @@ guard let command = args.first else {
            rdesk play-apps --json SERVICE_ACCOUNT.json
            rdesk play-tracks --json SERVICE_ACCOUNT.json --package PACKAGE
            rdesk workflow [--android | --windows | --windows-msix] [--dir mobile] [--team TEAMID] [--flutter 3.x]
+                          [--project PATH]  (--windows-msix: also check out the repositories its path: packages come from)
     """)
 }
 // The GitHub Actions workflow for cloud builds: rdesk workflow [--dir mobile] [--team TEAMID] [--flutter 3.x]
 if command == "workflow" {
     let target: CloudTarget = args.contains("--android") ? .android : args.contains("--windows-msix") ? .windowsMSIX : args.contains("--windows") ? .windows : .ios
-    print(target.yaml(projectDir: option("--dir") ?? ".", recipe: IOSRecipe(), teamID: option("--team"), flutterVersion: option("--flutter")))
+    var siblings: [SiblingRepo] = []
+    if target == .windowsMSIX, let path = option("--project") {
+        let root = URL(fileURLWithPath: path)
+        do { if let repo = await GitHubRepo.detect(root) { siblings = try await SiblingRepo.detect(root, repo: repo) } } catch { fail(error.localizedDescription) }
+    }
+    print(target.yaml(projectDir: option("--dir") ?? ".", recipe: IOSRecipe(), teamID: option("--team"), flutterVersion: option("--flutter"), siblings: siblings))
     exit(0)
 }
 

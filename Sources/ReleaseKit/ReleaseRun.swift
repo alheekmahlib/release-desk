@@ -824,6 +824,7 @@ public final class ReleaseRun: Identifiable {
                 throw ReleaseError.precondition("The repository has no \(missing.joined(separator: ", ")) secret yet. Set them from the Ship screen.")
             }
         }
+        if cloud.target == .windowsMSIX { try await prepareMSIXWorkflow(cloud, github: github) }
         log(cloud.target.secretNames.isEmpty ? "The workflow is in place" : "Workflow and secrets are in place", .success)
         if !plan.rehearsal, plan.recipe.writeBuildNumber, let project = try? FlutterProject.inspect(root, recipe: plan.recipe),
            project.version != plan.version || project.buildNumber != plan.build {
@@ -845,6 +846,7 @@ public final class ReleaseRun: Identifiable {
             inputs["rollout"] = "\(plan.microsoft?.rollout ?? 0)"
             inputs["upload"] = plan.rehearsal ? "false" : "true"
         }
+        if cloud.target == .windowsMSIX, try !plan.recipe.dartDefineArgs(in: root).isEmpty { inputs["dart_defines"] = "true" }
         var run = try await github.dispatch(cloud.repo, file: cloud.target.workflowFile, ref: ref, inputs: inputs, marker: marker)
         cloudRunURL = URL(string: run.htmlURL)
         log("Run \(run.id): \(run.htmlURL)")
@@ -949,6 +951,30 @@ public final class ReleaseRun: Identifiable {
             throw ReleaseError.precondition("pubspec.yaml on GitHub isn't ready for the Store: \(problems.joined(separator: "; ")). Fix it from the Ship screen, commit and push it.")
         }
         log("Microsoft Store: \(app.name) (\(app.storeID)), not linked. You upload the MSIX in Partner Center.")
+    }
+
+    /// Before an MSIX build: the workflow on GitHub gets the packages next to
+    /// the project, and has this Mac's Dart define file. The file is usually
+    /// git-ignored, so it goes as an encrypted Actions secret, sent again for
+    /// every build so that it is never an old copy.
+    private func prepareMSIXWorkflow(_ cloud: CloudBuild, github: GitHubClient) async throws {
+        let defines = !(try plan.recipe.dartDefineArgs(in: root)).isEmpty
+        let siblings = try await SiblingRepo.detect(root, repo: cloud.repo)
+        for s in siblings {
+            guard try await github.isPublic(s.fullName) else {
+                throw ReleaseError.precondition("The project takes a package from \(s.fullName), a private repository. The workflow's token can't read it.")
+            }
+            log("The workflow also checks out \(s.fullName)")
+        }
+        let yaml = try await github.file(cloud.repo, path: ".github/workflows/\(cloud.target.workflowFile)") ?? ""
+        if let problem = CloudWorkflow.msixProblem(yaml, siblings: siblings, dartDefines: defines) {
+            throw ReleaseError.precondition("\(problem) Update it from the Ship screen and push it.")
+        }
+        guard defines, let file = plan.recipe.dartDefineFile?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let text = try String(contentsOf: URL(fileURLWithPath: file, relativeTo: root), encoding: .utf8)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ReleaseError.precondition("The dart-define file \(file) is empty.") }
+        try await github.setSecret(CloudTarget.dartDefinesSecret, value: text, repo: cloud.repo)
+        log("Build settings from \(file), sent as the Actions secret \(CloudTarget.dartDefinesSecret)")
     }
 
     /// Downloads the run's MSIX into the project's build folder, with What's new next to it.
