@@ -35,6 +35,7 @@ struct ReleaseDeskApp: App {
                 Button("Refresh") { Task { await model.refreshAll() } }.keyboardShortcut("r")
                 Button("Overview") { model.route = .overview }.keyboardShortcut("1")
                 Button("Activity") { model.route = .activity }.keyboardShortcut("2")
+                Button("GitHub Releases") { model.route = .githubReleases }.keyboardShortcut("3")
                 Divider()
                 Toggle("Delete Old Builds After Shipping", isOn: Binding(get: { model.cleanBuilds }, set: { model.cleanBuilds = $0 }))
             }
@@ -85,6 +86,13 @@ struct RootView: View {
                 case .team(let id): TeamView(teamID: id)
                 case .app(let id): AppDetailView(appID: id)
                 case .ship(let id): ShipView(appID: id).id(id)
+                case .githubReleases: GitHubReleasesView()
+                case .run(let id):
+                    if let run = model.runs.first(where: { $0.id == id }) {
+                        LaunchConsole(run: run, onNew: { model.route = .githubReleases }).id(id)
+                    } else {
+                        GitHubReleasesView()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -141,7 +149,7 @@ struct MenuBarRuns: View {
                 MiniRun(run: run)
                     .contentShape(.rect)
                     .onTapGesture {
-                        model.route = .ship(run.plan.app.id)
+                        model.route = model.route(to: run)
                         openWindow(id: "main")
                         NSApp.activate()
                     }
@@ -162,7 +170,7 @@ struct MiniRun: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(run.plan.app.name).sensitive()
-                    Text("\(run.plan.version) (\(run.plan.build))")
+                    Text("\(run.plan.version) (\(run.plan.build))\(run.plan.githubOnly ? " · \(run.plan.platform.title)" : "")")
                 }
                 .font(.callout.weight(.medium))
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -184,10 +192,10 @@ struct MiniRun: View {
     private var statusLine: String {
         switch run.phase {
         case .running: "\(run.current?.title ?? "Starting") · \(clock(run.elapsed))"
-        case .succeeded: run.plan.unlinked != nil ? "Ready to upload in Partner Center" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped in \(clock(run.elapsed))"
+        case .succeeded: run.plan.githubOnly ? "In the GitHub release" : run.plan.unlinked != nil ? "Ready to upload in Partner Center" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped in \(clock(run.elapsed))"
         case .failed: run.failure ?? "Failed"
         case .cancelled: "Cancelled"
-        case .ready: "Ready"
+        case .ready: "Waiting for the other build on this Mac"
         }
     }
 }

@@ -13,6 +13,8 @@ struct CloudBuildCard: View {
     var dartDefines = false
     /// The build also makes the file for a GitHub release.
     var directDownload = false
+    /// The build goes to a GitHub release and to no store.
+    var githubOnly = false
     @Binding var onGitHub: Bool
     @Binding var repo: GitHubRepo?
     @Binding var ready: Bool
@@ -64,8 +66,17 @@ struct CloudBuildCard: View {
         }
     }
 
+    private var title: String {
+        if githubOnly { return target.isWindows ? "Build Windows on GitHub" : "Build Android on" }
+        return target.isWindows ? "Build on GitHub" : "Build on"
+    }
+
     private var explanation: String {
-        switch target {
+        if githubOnly {
+            return target.isWindows ? "A Mac can't build Windows apps, so a GitHub Windows runner builds the app and zips it. Release Desk adds the zip to the release."
+                : "A GitHub Linux runner builds and signs the APK. Release Desk adds it to the release."
+        }
+        return switch target {
         case .ios: "A GitHub macOS runner archives, signs and uploads; this Mac does the TestFlight steps. macOS minutes on private repositories cost more than Linux ones."
         case .android: "A GitHub Linux runner builds and signs the app bundle; Release Desk downloads it and releases it. No store credential goes to GitHub."
         case .windows: "A Mac can't build Windows apps, so a GitHub Windows runner builds the MSIX with Microsoft's Store CLI and uploads it to a draft submission; Release Desk then writes What's new and sends it for certification."
@@ -76,7 +87,7 @@ struct CloudBuildCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(target.isWindows ? "Build on GitHub" : "Build on", systemImage: target.isWindows ? "cloud" : "hammer").font(.headline)
+                Label(title, systemImage: target.isWindows ? "cloud" : "hammer").font(.headline)
                 Spacer()
                 if !target.isWindows {
                     Picker("Build on", selection: $onGitHub.animation(.snappy)) {
@@ -141,7 +152,7 @@ struct CloudBuildCard: View {
                 if let ghError, repo != nil { Label(ghError, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
             } else {
                 Text(target == .ios ? "Xcode and Flutter on this Mac archive, sign and upload."
-                                    : "Flutter on this Mac builds the app bundle with your upload key.")
+                                    : "Flutter on this Mac builds the \(githubOnly ? "APK" : "app bundle") with your upload key.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

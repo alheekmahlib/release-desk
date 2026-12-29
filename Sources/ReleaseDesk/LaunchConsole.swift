@@ -29,7 +29,7 @@ struct LaunchConsole: View {
         .confirmationDialog("Stop this release?", isPresented: $confirmCancel) {
             Button("Stop", role: .destructive) { run.cancel() }
         } message: {
-            Text("The current step is interrupted. Anything already sent to Apple stays there.")
+            Text("The current step is interrupted. Anything already sent stays there.")
         }
     }
 
@@ -53,6 +53,7 @@ struct LaunchConsole: View {
                 }
                 HStack(spacing: 8) {
                     PhaseBadge(run: run)
+                    if run.plan.githubOnly { Chip(text: "\(run.plan.platform.title) · GitHub release only", symbol: StepID.githubRelease.symbol) }
                     if run.plan.rehearsal { Chip(text: "Rehearsal", symbol: "theatermasks") }
                     ForEach(run.plan.groups) { g in Chip(text: g.name, symbol: g.isInternal ? "building.2" : "globe", sensitive: true) }
                     if let t = run.plan.play {
@@ -91,7 +92,7 @@ struct LaunchConsole: View {
             Link(destination: url) { Label("GitHub release", systemImage: "arrow.up.right.square") }
                 .buttonStyle(.glass).controlSize(.large)
         }
-        if run.phase == .running {
+        if run.phase == .running || run.phase == .ready {
             Button(role: .destructive) { confirmCancel = true } label: { Label("Stop", systemImage: "stop.fill") }
                 .buttonStyle(.glass).controlSize(.large)
         } else {
@@ -107,14 +108,17 @@ struct LaunchConsole: View {
                 .buttonStyle(.glass).controlSize(.large)
                 if run.phase == .failed || run.phase == .cancelled {
                     Button {
-                        do { _ = try model.resume(run) } catch { model.alert = error.localizedDescription }
+                        do {
+                            let again = try model.resume(run)
+                            if again.plan.githubOnly { model.route = .run(again.id) }
+                        } catch { model.alert = error.localizedDescription }
                     } label: {
-                        Label(run.plan.platform.isApple && run.step(.upload).state == .done ? "Resume from Apple processing" : "Try again",
+                        Label(run.uploadedToApple ? "Resume from Apple processing" : "Try again",
                               systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.glass).controlSize(.large)
                 }
-                if run.phase == .succeeded, run.plan.platform.isApple, !run.plan.rehearsal {
+                if run.phase == .succeeded, run.plan.platform.isApple, !run.plan.rehearsal, !run.plan.githubOnly {
                     Button { model.route = .app(run.plan.app.id); model.pendingReview = run.plan.app.id } label: {
                         Label("Submit to App Store…", systemImage: "checkmark.shield")
                     }
@@ -131,9 +135,9 @@ struct PhaseBadge: View {
     let run: ReleaseRun
     var body: some View {
         let (text, color): (String, Color) = switch run.phase {
-        case .ready: ("Ready", .secondary)
+        case .ready: ("Waiting for the other build", .secondary)
         case .running: (run.current.map { "\($0.title)…" } ?? "Starting…", Palette.cyan)
-        case .succeeded: (run.plan.unlinked != nil ? "Ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped", Palette.mint)
+        case .succeeded: (run.plan.githubOnly ? "On GitHub" : run.plan.unlinked != nil ? "Ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped", Palette.mint)
         case .failed: ("Stopped at \(run.steps.first { if case .failed = $0.state { true } else { false } }?.id.title ?? "a step")", Palette.ember)
         case .cancelled: ("Cancelled", .secondary)
         }

@@ -12,10 +12,12 @@ struct Sidebar: View {
         let selection = Binding<Route?>(
             get: {
                 if case .ship(let id) = model.route { return .app(id) }
+                if case .run = model.route { return .githubReleases }
                 return model.route
             },
             set: { new in
                 guard let new else { return }
+                if new == .githubReleases, case .run = model.route { return }
                 if case .app(let id) = new, case .ship(let current) = model.route, current == id { return }
                 model.route = new
             })
@@ -33,6 +35,7 @@ struct Sidebar: View {
                     }
                 } icon: { Image(systemName: "waveform.path.ecg") }
                 .tag(Route.activity)
+                Label("GitHub releases", systemImage: StepID.githubRelease.symbol).tag(Route.githubReleases)
             }
 
             ForEach(model.workspace.accounts) { account in

@@ -15,7 +15,6 @@ struct GitHubReleaseCard: View {
     @Binding var repo: GitHubRepo?
 
     @Environment(AppModel.self) private var model
-    @State private var found: GitHubRepo?
     @State private var release: GitHubRelease?
     @State private var problem: String?
     @State private var checking = false
@@ -103,22 +102,22 @@ struct GitHubReleaseCard: View {
         // Wait until the version is typed.
         try? await Task.sleep(for: .milliseconds(400))
         if Task.isCancelled { return }
-        if found == nil { found = await GitHubRepo.detect(link.url) }
-        guard let found else {
-            problem = "This project has no GitHub remote (origin)."
-            return
-        }
         do {
-            guard try await model.github.canPush(found) else {
-                problem = "Your GitHub user can't add releases to \(found.fullName)."
-                return
-            }
-            let existing = try await model.github.release(found, version: version)
+            let target = try await model.github.releaseTarget(link.url, version: version)
             if Task.isCancelled { return }
-            release = existing
-            repo = found
+            release = target.release
+            repo = target.repo
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }
         }
+    }
+}
+
+extension GitHubClient {
+    /// The project's repository, where this user can add releases, and the version's release if there is one.
+    func releaseTarget(_ folder: URL, version: String) async throws -> (repo: GitHubRepo, release: GitHubRelease?) {
+        guard let repo = await GitHubRepo.detect(folder) else { throw ReleaseError.precondition("This project has no GitHub remote (origin).") }
+        guard try await canPush(repo) else { throw ReleaseError.precondition("Your GitHub user can't add releases to \(repo.fullName).") }
+        return (repo, try await release(repo, version: version))
     }
 }

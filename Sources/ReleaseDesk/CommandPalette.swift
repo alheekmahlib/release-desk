@@ -34,6 +34,7 @@ struct CommandPalette: View {
         all += [
             Item(id: "overview", title: "Overview", subtitle: "Every app on every team", symbol: "square.grid.2x2", appID: nil, provider: nil) { $0.route = .overview },
             Item(id: "activity", title: "Activity", subtitle: "Releases and their logs", symbol: "waveform.path.ecg", appID: nil, provider: nil) { $0.route = .activity },
+            Item(id: "github-releases", title: "GitHub releases", subtitle: "Add builds to a release without a store", symbol: StepID.githubRelease.symbol, appID: nil, provider: nil) { $0.route = .githubReleases },
             Item(id: "new-app", title: "New app", subtitle: "Bundle id, store records, groups and upload key", symbol: "sparkles", appID: nil, provider: nil) { $0.newApp = true },
             Item(id: "connect-apple", title: "Connect App Store Connect", subtitle: "Add a team with its API key", symbol: "apple.logo", appID: nil, provider: nil) { $0.connecting = .apple },
             Item(id: "connect-google", title: "Connect Google Play", subtitle: "Sign in with Google, or use a service account", symbol: "play.fill", appID: nil, provider: nil) { $0.connecting = .google },

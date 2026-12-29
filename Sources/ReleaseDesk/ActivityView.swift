@@ -13,7 +13,7 @@ struct ActivityView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeader(title: "This session", symbol: "bolt.fill")
                         ForEach(model.runs.reversed()) { run in
-                            Button { model.route = .ship(run.plan.app.id) } label: { MiniRun(run: run).card(radius: 14, padding: 12) }
+                            Button { model.route = model.route(to: run) } label: { MiniRun(run: run).card(radius: 14, padding: 12) }
                                 .buttonStyle(.plain)
                         }
                     }
@@ -65,6 +65,7 @@ struct HistoryRow: View {
     private var outcome: some View {
         switch record.outcome {
         case "succeeded": Label("Shipped", systemImage: "checkmark.circle.fill").foregroundStyle(Palette.mint)
+        case "released": Label("On GitHub", systemImage: "checkmark.circle.fill").foregroundStyle(Palette.mint)
         case "built": Label("Built, upload by hand", systemImage: "shippingbox.fill").foregroundStyle(Palette.cyan)
         case "rehearsed": Label("Rehearsed", systemImage: "theatermasks.fill").foregroundStyle(Palette.violet)
         case "failed": Label("Stopped at \(record.failedStep ?? "?")", systemImage: "xmark.octagon.fill").foregroundStyle(Palette.ember)

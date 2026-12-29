@@ -95,6 +95,15 @@ public enum Platform: String, Codable, Sendable {
     /// A Mac App Store build (App Store Connect platform MAC_OS).
     case macos
 
+    public var title: String {
+        switch self {
+        case .ios: "iOS"
+        case .android: "Android"
+        case .windows: "Windows"
+        case .macos: "macOS"
+        }
+    }
+
     /// Goes through App Store Connect and TestFlight.
     public var isApple: Bool { self == .ios || self == .macos }
     /// The platform name App Store Connect uses.
@@ -163,6 +172,8 @@ public struct ReleasePlan: Sendable {
     public var unlinked: UnlinkedStoreApp?
     /// Also add the build to its version's GitHub release, in this repository.
     public var githubRelease: GitHubRepo?
+    /// Only add the build to the GitHub release: no store is asked or changed.
+    public var githubOnly = false
     /// The file it adds there; nil when this kind of build has none to add.
     public var releaseFile: ReleaseFile? { githubRelease == nil ? nil : ReleaseFile.of(platform, cloud: cloud?.target) }
     /// Resume: skip the steps before this one (iOS: only `.processing`).
@@ -247,13 +258,18 @@ public final class ReleaseRun: Identifiable {
         self.appGallery = appGallery
         self.microsoft = microsoft
         self.github = github
+        // An Apple IPA has to be exported for its file; everything else only makes the file people install.
+        let storeSteps: Set<StepID> = [.upload, .processing, .notes, .storeNotes, .groups, .review, .live, .bundle, .checkSigning, .playRelease, .agcRelease, .msSubmit]
         steps = StepID.steps(for: plan.platform, cloud: plan.cloud != nil)
+            .filter { !plan.githubOnly || (!storeSteps.contains($0) && !($0 == .export && plan.platform == .macos)) }
             .filter { ($0 != .playRelease || plan.play != nil) && ($0 != .agcRelease || plan.appGallery != nil) && ($0 != .msSubmit || plan.unlinked == nil)
                 && ($0 != .githubRelease || plan.releaseFile != nil) }
             .map { RunStep(id: $0) }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let safe = plan.app.name.replacingOccurrences(of: "/", with: "-")
-        logFile = WorkspaceStore.logs.appendingPathComponent("\(safe) \(plan.version) (\(plan.build)) \(stamp).log")
+        // Several platforms' builds for a GitHub release start in the same second.
+        let kind = plan.githubOnly ? "\(plan.platform.title) for GitHub " : ""
+        logFile = WorkspaceStore.logs.appendingPathComponent("\(safe) \(plan.version) (\(plan.build)) \(kind)\(stamp).log")
         sink = LogSink(file: logFile)
         sink.deliver = { [weak self] batch in
             MainActor.assumeIsolated { self?.receive(batch) }
@@ -270,7 +286,8 @@ public final class ReleaseRun: Identifiable {
         return Double(done) / Double(steps.count)
     }
 
-    public func step(_ id: StepID) -> RunStep { steps.first { $0.id == id }! }
+    /// The build reached App Store Connect in this run.
+    public var uploadedToApple: Bool { plan.platform.isApple && steps.contains { $0.id == .upload && $0.state == .done } }
 
     public func start() {
         guard phase == .ready else { return }
@@ -280,6 +297,8 @@ public final class ReleaseRun: Identifiable {
     }
 
     public func cancel() {
+        // One that still waits for its turn just ends.
+        if phase == .ready { return finish(.cancelled) }
         guard phase == .running else { return }
         task?.cancel()
     }
@@ -380,11 +399,11 @@ public final class ReleaseRun: Identifiable {
             }
         }
         if Task.isCancelled {
-            if let c = current, !step(c).state.isFinished { set(c, .failed("Cancelled")) }
+            if let c = current, steps.contains(where: { $0.id == c && !$0.state.isFinished }) { set(c, .failed("Cancelled")) }
             finish(.cancelled)
         } else {
             if plan.cleanUp { cleanUp() }
-            log(plan.unlinked != nil ? "The MSIX is ready at \(ipa?.path ?? "?"). Upload it in Partner Center." : plan.rehearsal ? "Rehearsal finished. The \(plan.platform == .ios ? "IPA" : plan.platform == .macos ? "PKG" : "bundle") is ready at \(ipa?.path ?? "?")." : "Shipped \(plan.app.name) \(plan.version) (\(plan.build)).", .success)
+            log(plan.githubOnly ? "\(plan.app.name) \(plan.version) (\(plan.build)) is in the GitHub release." : plan.unlinked != nil ? "The MSIX is ready at \(ipa?.path ?? "?"). Upload it in Partner Center." : plan.rehearsal ? "Rehearsal finished. The \(plan.platform == .ios ? "IPA" : plan.platform == .macos ? "PKG" : "bundle") is ready at \(ipa?.path ?? "?")." : "Shipped \(plan.app.name) \(plan.version) (\(plan.build)).", .success)
             finish(.succeeded)
         }
     }
@@ -412,7 +431,9 @@ public final class ReleaseRun: Identifiable {
         var busy = Self.inUse.subtracting(claimed)
         if plan.rehearsal { busy.formUnion(claimed) }
         var targets = BuildCleanup.cloudBundles(busy: busy)
-        if plan.platform.isApple, plan.cloud == nil {
+        if plan.githubOnly {
+            // The folders of earlier versions belong to store builds.
+        } else if plan.platform.isApple, plan.cloud == nil {
             targets += BuildCleanup.oldBuilds(in: root, platform: plan.platform == .macos ? "macos" : "ios",
                                               keep: "\(plan.version)-\(plan.build)", busy: busy)
         } else if plan.unlinked != nil {
@@ -445,14 +466,14 @@ public final class ReleaseRun: Identifiable {
             guard let bundle = project.macosBundleID else {
                 throw ReleaseError.precondition("This project has no macOS app (macos/Runner/Configs/AppInfo.xcconfig). Run `flutter create --platforms=macos .` first.")
             }
-            if bundle != plan.app.bundleID {
+            if bundle != plan.app.bundleID, !plan.githubOnly {
                 throw ReleaseError.precondition("The project builds \(bundle) on macOS, but the store app is \(plan.app.bundleID).")
             }
             let ent = (try? String(contentsOf: root.appendingPathComponent("macos/Runner/Release.entitlements"), encoding: .utf8)) ?? ""
-            guard ent.contains("com.apple.security.app-sandbox") else {
+            guard plan.githubOnly || ent.contains("com.apple.security.app-sandbox") else {
                 throw ReleaseError.precondition("macos/Runner/Release.entitlements has no com.apple.security.app-sandbox. The Mac App Store rejects apps that are not sandboxed; add it set to true.")
             }
-        } else if let bundle = project.iosBundleID, bundle != plan.app.bundleID {
+        } else if let bundle = project.iosBundleID, bundle != plan.app.bundleID, !plan.githubOnly {
             throw ReleaseError.precondition("The project builds \(bundle), but the store app is \(plan.app.bundleID).")
         }
         let flutter = try await Shell.capture("flutter", ["--version", "--machine"], cwd: root)
@@ -464,20 +485,24 @@ public final class ReleaseRun: Identifiable {
         let xcode = try await Shell.capture("/usr/bin/xcrun", ["xcodebuild", "-version"])
         log(xcode.replacingOccurrences(of: "\n", with: ", "))
 
-        detail(.prepare, "Checking App Store Connect")
-        let existing = try await client.builds(appID: plan.app.id, limit: 5, number: "\(plan.build)", version: plan.version, platform: plan.platform.ascName)
-        if !existing.isEmpty {
-            throw ReleaseError.precondition("Build \(plan.version) (\(plan.build)) is already on App Store Connect. Pick a higher build number.")
+        if !plan.githubOnly {
+            detail(.prepare, "Checking App Store Connect")
+            let existing = try await client.builds(appID: plan.app.id, limit: 5, number: "\(plan.build)", version: plan.version, platform: plan.platform.ascName)
+            if !existing.isEmpty {
+                throw ReleaseError.precondition("Build \(plan.version) (\(plan.build)) is already on App Store Connect. Pick a higher build number.")
+            }
         }
 
-        if plan.rehearsal {
+        if plan.githubOnly {
+            log("pubspec.yaml stays as it is; the version goes to flutter as --build-name and --build-number.")
+        } else if plan.rehearsal {
             log("Rehearsal leaves pubspec.yaml as it is; the build number goes to flutter as --build-number.")
         } else if plan.recipe.writeBuildNumber, project.version != plan.version || project.buildNumber != plan.build {
             try project.writeVersion(plan.version, build: plan.build)
             log("pubspec.yaml → version: \(plan.version)+\(plan.build)", .success)
         }
 
-        let work = root.appendingPathComponent("build/\(plan.platform == .macos ? "macos" : "ios")/release-desk/\(plan.version)-\(plan.build)", isDirectory: true)
+        let work = root.appendingPathComponent("build/\(plan.platform == .macos ? "macos" : "ios")/release-desk/\(plan.version)-\(plan.build)\(plan.githubOnly ? "-github" : "")", isDirectory: true)
         try await checkGitHubRelease()
         try? FileManager.default.removeItem(at: work)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
@@ -533,7 +558,7 @@ public final class ReleaseRun: Identifiable {
         guard v == plan.version, b == "\(plan.build)" else {
             throw ReleaseError.precondition("The archive is \(v) (\(b)), expected \(plan.version) (\(plan.build)).")
         }
-        if plist["LSApplicationCategoryType"] == nil {
+        if plist["LSApplicationCategoryType"] == nil, !plan.githubOnly {
             log("Info.plist has no LSApplicationCategoryType; App Store Connect will refuse the upload without an app category.", .warning)
         }
         ctx.archive = archive
@@ -820,6 +845,8 @@ public final class ReleaseRun: Identifiable {
             }
         } else if cloud.target == .windows {
             try await checkMicrosoft()
+        } else if plan.githubOnly {
+            if cloud.target == .windowsMSIX { try await checkMSIXSetup(cloud.repo, github: github) }
         } else if cloud.target == .windowsMSIX {
             try await checkUnlinked(cloud.repo, github: github)
         } else {
@@ -839,7 +866,7 @@ public final class ReleaseRun: Identifiable {
         }
         if cloud.target == .windowsMSIX || cloud.target == .android { try await prepareWorkflow(cloud, github: github) }
         log(cloud.target.secretNames.isEmpty ? "The workflow is in place" : "Workflow and secrets are in place", .success)
-        if !plan.rehearsal, plan.recipe.writeBuildNumber, let project = try? FlutterProject.inspect(root, recipe: plan.recipe),
+        if !plan.rehearsal, !plan.githubOnly, plan.recipe.writeBuildNumber, let project = try? FlutterProject.inspect(root, recipe: plan.recipe),
            project.version != plan.version || project.buildNumber != plan.build {
             try project.writeVersion(plan.version, build: plan.build)
             log("pubspec.yaml → version: \(plan.version)+\(plan.build) (the cloud build gets the number as --build-number)", .success)
@@ -901,6 +928,10 @@ public final class ReleaseRun: Identifiable {
             }
             throw ReleaseError.precondition("The GitHub run ended \(run.conclusion ?? "badly"). Its log is above and on GitHub.")
         }
+        if plan.githubOnly {
+            log("Built on GitHub", .success)
+            return .done
+        }
         if cloud.target == .android {
             detail(.cloudBuild, "Downloading the app bundle")
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(BuildCleanup.cloudBundlePrefix)\(run.id)")
@@ -947,8 +978,8 @@ public final class ReleaseRun: Identifiable {
         log("GitHub release: \(tag.map { "\($0) exists, this build joins it" } ?? "\(GitHubRelease.tag(for: plan.version)) will be made") on \(repo.fullName)")
     }
 
-    /// Adds this build's file to the version's release. The build is already
-    /// out by now, so a problem here is a warning and not a failed run.
+    /// Adds this build's file to the version's release. A store build is already
+    /// out by now, so there a problem is a warning and not a failed run.
     private func addToGitHubRelease(_ ctx: inout Context) async throws -> StepState {
         guard let github, let repo = plan.githubRelease, let kind = plan.releaseFile else { return .skipped("Turned off") }
         do {
@@ -981,7 +1012,7 @@ public final class ReleaseRun: Identifiable {
             githubReleaseURL = URL(string: release.url)
             return .done
         } catch {
-            if Task.isCancelled { throw error }
+            if Task.isCancelled || plan.githubOnly { throw error }
             return .warning("Not added to the GitHub release: \(error.localizedDescription)")
         }
     }
@@ -1098,6 +1129,16 @@ public final class ReleaseRun: Identifiable {
         log("Microsoft Store: \(app.name) (\(app.id))\(app.pendingSubmissionID != nil ? ", a draft submission exists and will be replaced" : "")")
     }
 
+    /// Before a Windows build for the GitHub release only. The workflow packs the
+    /// MSIX first and zips the same app, so the project needs its MSIX settings.
+    private func checkMSIXSetup(_ repo: GitHubRepo, github: GitHubClient) async throws {
+        if let problem = MSIXConfig.versionProblem(plan.version) { throw ReleaseError.precondition(problem) }
+        let path = (repo.projectDir == "." ? "" : repo.projectDir + "/") + "pubspec.yaml"
+        guard let pubspec = try await github.file(repo, path: path), pubspec.contains("msix_config:") else {
+            throw ReleaseError.precondition("\(path) on \(repo.fullName)'s default branch has no msix_config. Add it from the app's Microsoft Store Ship screen, commit and push it.")
+        }
+    }
+
     /// Before an MSIX build for an account that isn't linked: the version can
     /// go to the Store, and the pushed pubspec.yaml has this app's identity
     /// (the runner builds what is on GitHub, not what is on this Mac).
@@ -1201,7 +1242,7 @@ public final class ReleaseRun: Identifiable {
     private func prepareAndroid(_ ctx: inout Context) async throws -> StepState {
         let project = try FlutterProject.inspect(root, recipe: plan.recipe)
         log("Flutter project \(project.name), pubspec \(project.version)+\(project.buildNumber), package \(project.androidPackage ?? "?")")
-        if let pkg = project.androidPackage, pkg != plan.app.bundleID {
+        if let pkg = project.androidPackage, pkg != plan.app.bundleID, !plan.githubOnly {
             throw ReleaseError.precondition("The project builds \(pkg), but the store app is \(plan.app.bundleID).")
         }
         let flutter = try await Shell.capture("flutter", ["--version", "--machine"], cwd: root)
@@ -1211,13 +1252,14 @@ public final class ReleaseRun: Identifiable {
         try logDartDefines()
         var warning: String?
         if !project.hasUploadKey {
-            let text = "No android/key.properties: the bundle would be signed with the debug key, which Play refuses."
+            let text = plan.githubOnly ? "No android/key.properties: the APK would be signed with the debug key, and people couldn't update to it."
+                : "No android/key.properties: the bundle would be signed with the debug key, which Play refuses."
             if plan.rehearsal { warning = text } else { throw ReleaseError.precondition(text) }
         }
         try await checkAndroidStores()
         try await checkGitHubRelease()
-        if plan.rehearsal {
-            log("Rehearsal leaves pubspec.yaml as it is.")
+        if plan.rehearsal || plan.githubOnly {
+            log("pubspec.yaml stays as it is.")
         } else if plan.recipe.writeBuildNumber, project.version != plan.version || project.buildNumber != plan.build {
             try project.writeVersion(plan.version, build: plan.build)
             log("pubspec.yaml → version: \(plan.version)+\(plan.build)", .success)

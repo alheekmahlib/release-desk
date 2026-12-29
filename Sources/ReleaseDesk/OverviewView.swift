@@ -61,7 +61,7 @@ struct OverviewView: View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: "Shipping now", symbol: "paperplane.fill")
             ForEach(model.runs.filter { $0.phase == .running }) { run in
-                Button { model.route = .ship(run.plan.app.id) } label: {
+                Button { model.route = model.route(to: run) } label: {
                     MiniRun(run: run).card(radius: 14, padding: 12)
                 }
                 .buttonStyle(.plain)

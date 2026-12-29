@@ -55,6 +55,30 @@ private func plan(_ platform: Platform, cloud: CloudTarget? = nil, release: Bool
     #expect(mac.firstIndex(of: .githubRelease) == mac.firstIndex(of: .upload)! + 1)
 }
 
+@MainActor @Test func aGitHubOnlyRunTouchesNoStore() {
+    func steps(_ platform: Platform, cloud: CloudTarget? = nil) -> [StepID] {
+        var p = plan(platform, cloud: cloud)
+        p.play = nil
+        p.githubOnly = true
+        return ReleaseRun(plan: p).steps.map(\.id)
+    }
+    #expect(steps(.android) == [.prepare, .githubRelease])
+    #expect(steps(.android, cloud: .android) == [.prepare, .cloudBuild, .githubRelease])
+    #expect(steps(.windows, cloud: .windowsMSIX) == [.prepare, .cloudBuild, .githubRelease])
+    #expect(steps(.macos) == [.prepare, .archive, .githubRelease])
+    #expect(steps(.ios) == [.prepare, .archive, .sign, .export, .githubRelease])
+}
+
+@MainActor @Test func aWaitingRunCanBeCancelled() {
+    let run = ReleaseRun(plan: plan(.android))
+    var finished = 0
+    run.onFinish = { _ in finished += 1 }
+    run.cancel()
+    run.start()
+    run.cancel()
+    #expect(run.phase == .cancelled && finished == 1 && !run.uploadedToApple)
+}
+
 @Test func androidWorkflowChecksOutSiblingsAndBuildsAnAPK() {
     let siblings = [SiblingRepo(fullName: "me/tour", folder: "tour")]
     let y = CloudWorkflow.androidYAML(projectDir: ".", flutterVersion: "3.50.0", siblings: siblings, directDownload: true)

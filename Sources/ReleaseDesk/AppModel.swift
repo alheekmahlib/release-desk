@@ -9,6 +9,9 @@ enum Route: Hashable {
     case team(UUID)
     case app(String)
     case ship(String)
+    case githubReleases
+    /// A build for the GitHub release only; those belong to no store app's page.
+    case run(UUID)
 }
 
 struct TeamState {
@@ -118,10 +121,12 @@ final class AppModel {
     }
 
     func activeRun(for appID: String) -> ReleaseRun? {
-        runs.last { $0.plan.app.id == appID && ($0.phase == .running || $0.phase == .ready) }
+        runs.last { $0.plan.app.id == appID && !$0.plan.githubOnly && ($0.phase == .running || $0.phase == .ready) }
     }
 
-    func latestRun(for appID: String) -> ReleaseRun? { runs.last { $0.plan.app.id == appID } }
+    func latestRun(for appID: String) -> ReleaseRun? { runs.last { $0.plan.app.id == appID && !$0.plan.githubOnly } }
+
+    func route(to run: ReleaseRun) -> Route { run.plan.githubOnly ? .run(run.id) : .ship(run.plan.app.id) }
 
     var runningCount: Int { runs.filter { $0.phase == .running }.count }
 
@@ -600,7 +605,7 @@ final class AppModel {
         var plan = plan
         plan.cleanUp = cleanBuilds
         let run: ReleaseRun
-        if plan.unlinked != nil {
+        if plan.unlinked != nil || (plan.githubOnly && plan.platform == .windows) {
             run = ReleaseRun(plan: plan, github: github)
         } else if plan.platform == .windows {
             guard let team = team(ofApp: plan.app.id) else { throw ReleaseError.precondition("No Partner Center account for this app") }
@@ -618,9 +623,17 @@ final class AppModel {
         }
         run.onFinish = { [weak self] r in self?.finished(r) }
         runs.append(run)
-        run.start()
+        if !hasToWait(run) { run.start() }
         updateDock()
         return run
+    }
+
+    /// Builds for the GitHub release start together. Those on this Mac take
+    /// turns, since two flutter builds in one folder get in each other's way.
+    private func hasToWait(_ run: ReleaseRun) -> Bool {
+        run.plan.githubOnly && run.plan.cloud == nil && runs.contains {
+            $0.id != run.id && $0.phase == .running && $0.plan.cloud == nil && $0.plan.projectRoot.standardizedFileURL == run.plan.projectRoot.standardizedFileURL
+        }
     }
 
     /// Puts the team's App Store Connect key into the repository's Actions
@@ -676,7 +689,7 @@ final class AppModel {
     /// done), or a failed Android release from the start.
     func resume(_ run: ReleaseRun) throws -> ReleaseRun {
         var plan = run.plan
-        let uploaded = run.plan.platform.isApple && run.step(.upload).state == .done
+        let uploaded = run.uploadedToApple
         plan.startAt = uploaded ? .processing : nil
         // It comes before Apple's processing, and needs the archive of the earlier run.
         if uploaded { plan.githubRelease = nil }
@@ -687,13 +700,16 @@ final class AppModel {
         let failed = run.steps.first { if case .failed = $0.state { true } else { false } }
         workspace.runs.insert(RunRecord(id: run.id, appID: run.plan.app.id, appName: run.plan.app.name, version: run.plan.version,
                                         build: run.plan.build, started: run.started ?? Date(), finished: run.finished,
-                                        outcome: run.phase == .succeeded && run.plan.unlinked != nil ? "built"
+                                        outcome: run.phase == .succeeded && run.plan.githubOnly ? "released"
+                                            : run.phase == .succeeded && run.plan.unlinked != nil ? "built"
                                             : run.plan.rehearsal && run.phase == .succeeded ? "rehearsed" : "\(run.phase)",
                                         failedStep: failed?.id.title, logPath: run.logFile.path), at: 0)
         if workspace.runs.count > 200 { workspace.runs.removeLast(workspace.runs.count - 200) }
         save()
+        for waiting in runs where waiting.phase == .ready && !hasToWait(waiting) { waiting.start() }
         updateDock()
         notify(run)
+        if run.plan.githubOnly { return }
         Task { await refresh(appID: run.plan.app.id) }
     }
 
@@ -707,8 +723,8 @@ final class AppModel {
         let name = "\(run.plan.app.name) \(run.plan.version) (\(run.plan.build))"
         switch run.phase {
         case .succeeded:
-            content.title = run.plan.unlinked != nil ? "\(name) is ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped \(name)"
-            content.body = run.plan.unlinked != nil ? "Upload the MSIX in Partner Center." : run.plan.rehearsal ? "\(name) built and signed." : run.plan.platform == .windows
+            content.title = run.plan.githubOnly ? "\(name) for \(run.plan.platform.title) is on GitHub" : run.plan.unlinked != nil ? "\(name) is ready to upload" : run.plan.rehearsal ? "Rehearsal passed" : "Shipped \(name)"
+            content.body = run.plan.githubOnly ? "It is in the version's release." : run.plan.unlinked != nil ? "Upload the MSIX in Partner Center." : run.plan.rehearsal ? "\(name) built and signed." : run.plan.platform == .windows
                 ? "It is in Microsoft Store certification." : (run.plan.platform == .android
                 ? [run.plan.play.map { "It is on Google Play, \($0.track) track." }, run.plan.appGallery.map { _ in "AppGallery is reviewing it." }]
                     .compactMap { $0 }.joined(separator: " ")
