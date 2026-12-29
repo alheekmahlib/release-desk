@@ -73,7 +73,12 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .top) {
+        .scrollEdgeEffectStyle(.hard, for: .top)
+        // A fresh list when a team comes or goes. A row that is inserted and
+        // selected at once otherwise stays drawn in its old place when a group
+        // above it opens.
+        .id(model.workspace.accounts.flatMap(\.teams).map(\.id))
+        .safeAreaBar(edge: .top) {
             HStack(spacing: 10) {
                 BrandGlyph(size: 26)
                 VStack(alignment: .leading, spacing: 0) {
